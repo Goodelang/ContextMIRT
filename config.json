@@ -1,0 +1,43 @@
+{
+    "project_name": "ContextMIRT: Context-Augmented Multidimensional IRT with Neural Latent Regression and Sparse Moderation",
+    "data_dir": "data",
+    "results_dir": "results",
+    "sim_seeds": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
+    "empirical_seeds": [42, 100, 200, 300, 400],
+    "hyperparameters": {
+        "correlated": true,
+        "prior_hidden_dims": [128, 64],
+        "encoder_hidden_dims": [256, 128],
+        "hidden_dim": 64,
+        "n_hidden_layers": 2,
+        "lr": 0.005,
+        "weight_decay": 0.0001,
+        "epochs": 60,
+        "kl_weight": 0.01,
+        "l1_dif_weight": 0.001
+    },
+    "simulation": {
+        "n_users": 2500,
+        "n_items": 60,
+        "n_dims": 3,
+        "n_bg_features": 6,
+        "d_bg_highdim": [50, 200],
+        "theta_corr": 0.5,
+        "dif_ratio": 0.15,
+        "sparse_rates": [0.3, 0.5, 0.7, 0.85]
+    },
+    "real_data": {
+        "datasets": [
+            "timss_sgp",
+            "timss_usa",
+            "timss_chl",
+            "pisa_sgp_itemrt",
+            "pisa_usa_itemrt",
+            "pisa_chl_itemrt",
+            "pisa_sgp_qqq",
+            "pisa_usa_qqq",
+            "pisa_chl_qqq"
+        ],
+        "n_dims": 4
+    }
+}
