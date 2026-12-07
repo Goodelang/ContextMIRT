@@ -28,6 +28,31 @@ PISA_QQQ_BG_COLS = [
 ]
 
 
+PISA_NOMINAL_COLS = ("ISCEDP", "IMMIG")
+
+
+def encode_pisa_nominal_matrix(X_raw, col_names, nominal_cols=PISA_NOMINAL_COLS):
+    """One-hot encode nominal PISA indicators (drop-first reference coding) while preserving NaN masks."""
+    out_cols = []
+    out_names = []
+    for idx, col in enumerate(col_names):
+        vals = X_raw[:, idx].astype(np.float32)
+        if col not in nominal_cols:
+            out_cols.append(vals)
+            out_names.append(col)
+            continue
+        valid = vals[~np.isnan(vals)]
+        cats = sorted(int(round(v)) for v in np.unique(valid))
+        if len(cats) <= 1:
+            continue
+        # Drop first category as reference level to avoid collinearity
+        for cat in cats[1:]:
+            ind = np.where(np.isnan(vals), np.nan, (np.round(vals) == cat).astype(np.float32)).astype(np.float32)
+            out_cols.append(ind)
+            out_names.append(f"{col}_{cat}")
+    return np.stack(out_cols, axis=1).astype(np.float32), out_names
+
+
 def preprocess_pisa_qqq():
     cog_path = os.path.join(DATASETS_DIR, "CY08MSP_STU_COG.SAV")
     qqq_path = os.path.join(DATASETS_DIR, "CY08MSP_STU_QQQ.SAV")
@@ -73,9 +98,11 @@ def preprocess_pisa_qqq():
             Y[valid_mask & correct_mask, j] = 1.0
             Mask[valid_mask, j] = 1.0
 
-        # Background questionnaire covariates (NaNs preserved; imputed and Z-scored per train fold)
-        x_qqq_cols = [df_f[col].values.astype(np.float32) for col in active_qqq_cols]
-        X_qqq = np.stack(x_qqq_cols, axis=1).astype(np.float32)
+        # Background questionnaire covariates: one-hot encode nominal indicators (ISCEDP, IMMIG)
+        # while preserving NaNs for fold-specific median imputation and Z-scoring.
+        x_raw_cols = [df_f[col].values.astype(np.float32) for col in active_qqq_cols]
+        X_qqq_raw = np.stack(x_raw_cols, axis=1).astype(np.float32)
+        X_qqq, encoded_qqq_cols = encode_pisa_nominal_matrix(X_qqq_raw, active_qqq_cols)
 
         # Clean summary timing features [Std_logRT, Mean_logRT]
         tt_cols = [c[:-1] + "TT" for c in non_nan_s if (c[:-1] + "TT") in df_f.columns]
@@ -100,7 +127,7 @@ def preprocess_pisa_qqq():
             X_agg=X_agg_rt,
             pv1math=pv1math,
             n_items=n_items,
-            qqq_cols=np.array(active_qqq_cols),
+            qqq_cols=np.array(encoded_qqq_cols),
         )
         print(
             f"Saved {country_code} merged QQQ: n={n_students}, items={n_items}, "

@@ -61,11 +61,17 @@ DATASETS_DIR = os.environ.get('CONTEXTMIRT_DATA_DIR', os.environ.get('DATASETS_D
 PISA_LABEL_MAP = {
     'Mean_logRT': 'Mean_logRT (Avg. Pacing)',
     'ISCEDP': 'ISCEDP (Program Track)',
+    'ISCEDP_344': 'ISCEDP_344 (Upper-Sec. Track)',
+    'ISCEDP_354': 'ISCEDP_354 (Vocational Track)',
+    'IMMIG_2': 'IMMIG_2 (2nd-Gen. Immigrant)',
+    'IMMIG_3': 'IMMIG_3 (1st-Gen. Immigrant)',
     'Std_logRT': 'Std_logRT (Pacing SD)',
     'MATHEFF': 'MATHEFF (Math Efficacy)',
     'ST001D01T': 'ST001D01T (Grade Level)',
     'FAMCON': 'FAMCON (Math Familiarity)',
     'HOMEPOS': 'HOMEPOS (Home Possess.)',
+    'GRADE': 'GRADE (Relative Grade)',
+    'MISSSC': 'MISSSC (Missed School)',
     'ST004D01T': 'ST004D01T (Gender)',
     'ESCS': 'ESCS (Socio-Econ. Index)',
     'EXERPRAC': 'EXERPRAC (Practice Freq.)',
@@ -418,7 +424,7 @@ def regen_fig4_feature_attributions():
     ], loc='lower right', fontsize=8.3, frameon=False)
 
     bars2 = ax2.barh(p_labels, p_vals, color=p_cols, height=0.62)
-    ax2.set_title(r'(b) PISA 2022 Singapore (QQQ+Agg-RT, $d_{\mathrm{bg}}=52$)', fontweight='bold', pad=10)
+    ax2.set_title(r'(b) PISA 2022 Singapore (QQQ+Agg-RT, $d_{\mathrm{bg}}=53$)', fontweight='bold', pad=10)
     ax2.set_xlabel('Relative Gradient Attribution (%)')
     ax2.set_xlim(0, max(p_vals) * 1.24)
     ax2.invert_yaxis()
