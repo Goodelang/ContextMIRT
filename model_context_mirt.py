@@ -1,3 +1,4 @@
+import math
 import numpy as np
 import torch
 import torch.nn as nn
@@ -319,7 +320,7 @@ class StandardMIRT(_BaseVariationalMIRT):
         logits = torch.matmul(theta, self.a.T) - self.b
         return logits, post_mu, post_logvar, theta
 
-    def compute_loss(self, responses, obs_mask, kl_weight=0.01, return_details=False):
+    def compute_loss(self, responses, obs_mask, kl_weight=0.01, elbo_mode="mean", return_details=False):
         enc_out = self.theta_encoder(responses, obs_mask)
         if self.correlated:
             post_mu, post_logvar, post_tril = enc_out
@@ -329,8 +330,11 @@ class StandardMIRT(_BaseVariationalMIRT):
             theta = self.reparameterize(post_mu, post_logvar)
 
         logits = torch.matmul(theta, self.a.T) - self.b
-        bce_loss = F.binary_cross_entropy_with_logits(logits, responses, reduction='none')
-        bce_loss = (bce_loss * obs_mask).sum() / (obs_mask.sum() + 1e-8)
+        bce_raw = F.binary_cross_entropy_with_logits(logits, responses, reduction='none')
+        if elbo_mode == "strict":
+            bce_loss = (bce_raw * obs_mask).sum() / max(responses.shape[0], 1)
+        else:
+            bce_loss = (bce_raw * obs_mask).sum() / (obs_mask.sum() + 1e-8)
 
         if self.correlated:
             L_q = build_posterior_cholesky(post_logvar, post_tril, self.n_dims)
@@ -345,6 +349,44 @@ class StandardMIRT(_BaseVariationalMIRT):
         if return_details:
             return {"total_loss": total_loss, "bce_loss": bce_loss, "kl_div": kl_div, "l1_dif_penalty": torch.tensor(0.0)}
         return total_loss, bce_loss, kl_div
+
+    def compute_iwae_loss(self, responses, obs_mask, n_samples=5):
+        """Importance-weighted marginal ELBO (I-WAVE style, Urban & Bauer 2021) with exact per-examinee scaling."""
+        enc_out = self.theta_encoder(responses, obs_mask)
+        batch_size = responses.shape[0]
+        if self.correlated:
+            post_mu, post_logvar, post_tril = enc_out
+            L_q = build_posterior_cholesky(post_logvar, post_tril, self.n_dims)
+            eps = torch.randn(n_samples, batch_size, self.n_dims, 1, device=post_mu.device, dtype=post_mu.dtype)
+            theta = post_mu.unsqueeze(0) + torch.matmul(L_q.unsqueeze(0), eps).squeeze(-1)
+            log_q = -0.5 * (
+                self.n_dims * math.log(2.0 * math.pi)
+                + 2.0 * torch.sum(torch.log(torch.diagonal(L_q, dim1=-2, dim2=-1) + 1e-8), dim=-1).unsqueeze(0)
+                + torch.sum(eps.squeeze(-1).pow(2), dim=-1)
+            )
+            prior_logvar = torch.zeros_like(post_logvar)
+            L_p = self._prior_cholesky(prior_logvar)
+            z_p = torch.linalg.solve_triangular(L_p.unsqueeze(0).expand(n_samples, -1, -1, -1), theta.unsqueeze(-1), upper=False).squeeze(-1)
+            log_p = -0.5 * (
+                self.n_dims * math.log(2.0 * math.pi)
+                + 2.0 * torch.sum(torch.log(torch.diagonal(L_p, dim1=-2, dim2=-1) + 1e-8), dim=-1).unsqueeze(0)
+                + torch.sum(z_p.pow(2), dim=-1)
+            )
+        else:
+            post_mu, post_logvar = enc_out
+            std = torch.exp(0.5 * post_logvar)
+            eps = torch.randn(n_samples, batch_size, self.n_dims, device=post_mu.device, dtype=post_mu.dtype)
+            theta = post_mu.unsqueeze(0) + eps * std.unsqueeze(0)
+            log_q = -0.5 * torch.sum(math.log(2.0 * math.pi) + post_logvar.unsqueeze(0) + eps.pow(2), dim=-1)
+            log_p = -0.5 * torch.sum(math.log(2.0 * math.pi) + theta.pow(2), dim=-1)
+
+        logits = torch.matmul(theta, self.a.T) - self.b.unsqueeze(0).unsqueeze(0)
+        y_exp = responses.unsqueeze(0).expand_as(logits)
+        m_exp = obs_mask.unsqueeze(0).expand_as(logits)
+        log_lik = -(F.binary_cross_entropy_with_logits(logits, y_exp, reduction='none') * m_exp).sum(dim=-1)
+        log_w = log_lik + log_p - log_q
+        iwae_elbo = torch.logsumexp(log_w, dim=0) - math.log(n_samples)
+        return -iwae_elbo.mean()
 
 
 class StandardMIRT_SparseDIF(_BaseVariationalMIRT):
@@ -509,11 +551,24 @@ class ContextMIRT_SparseDIF(_BaseVariationalMIRT):
         logits, post_mu, post_logvar, prior_mu, prior_logvar, theta, _ = self._forward_internal(responses, obs_mask, X)
         return logits, post_mu, post_logvar, prior_mu, prior_logvar, theta
 
-    def compute_loss(self, responses, obs_mask, X, kl_weight=0.01, l1_dif_weight=0.001, adaptive_weights=None, return_details=False):
+    def compute_loss(
+        self,
+        responses,
+        obs_mask,
+        X,
+        kl_weight=0.01,
+        l1_dif_weight=0.001,
+        adaptive_weights=None,
+        elbo_mode="mean",
+        return_details=False,
+    ):
         logits, post_mu, post_logvar, prior_mu, prior_logvar, _, post_tril = self._forward_internal(responses, obs_mask, X)
 
-        bce_loss = F.binary_cross_entropy_with_logits(logits, responses, reduction='none')
-        bce_loss = (bce_loss * obs_mask).sum() / (obs_mask.sum() + 1e-8)
+        bce_raw = F.binary_cross_entropy_with_logits(logits, responses, reduction='none')
+        if elbo_mode == "strict":
+            bce_loss = (bce_raw * obs_mask).sum() / max(responses.shape[0], 1)
+        else:
+            bce_loss = (bce_raw * obs_mask).sum() / (obs_mask.sum() + 1e-8)
 
         if self.correlated:
             L_q = build_posterior_cholesky(post_logvar, post_tril, self.n_dims)
@@ -682,6 +737,223 @@ def eval_two_stage_pca_lr(s2_model, pca, resp, mask, X):
     if isinstance(s2_model, LinearLR_SparseDIF):
         return s2_model(resp, mask, X_pca_t, X_dif=X)
     return s2_model(resp, mask, X_pca_t)
+
+
+def _conditional_laplace_draws(Y, M, A, b, prior_mu, prior_cov, gamma=None, X=None, n_draws=20, n_newton=8, seed=0):
+    """Exact damped Newton-Raphson conditional Laplace draws from p(theta | Y, M, X) given fixed item & prior parameters."""
+    torch.manual_seed(seed)
+    N, J = Y.shape
+    D = A.shape[1]
+    device, dtype = Y.device, Y.dtype
+    eye_d = torch.eye(D, device=device, dtype=dtype).unsqueeze(0).expand(N, -1, -1)
+    if prior_cov.ndim == 2:
+        P_0 = torch.linalg.inv(prior_cov + 1e-5 * torch.eye(D, device=device, dtype=dtype)).unsqueeze(0).expand(N, -1, -1)
+    else:
+        P_0 = torch.linalg.inv(prior_cov + 1e-5 * eye_d)
+    dif_offset = torch.matmul(X, gamma.T) if (gamma is not None and X is not None) else 0.0
+    theta = prior_mu.clone()
+    for _ in range(n_newton):
+        logits = torch.matmul(theta, A.T) - b + dif_offset
+        probs = torch.sigmoid(logits)
+        grad = torch.matmul((Y - probs) * M, A) - torch.einsum("nij,nj->ni", P_0, theta - prior_mu)
+        w = probs * (1.0 - probs) * M
+        H = torch.einsum("nj,jd,je->nde", w, A, A) + P_0 + 1e-5 * eye_d
+        step = torch.linalg.solve(H, grad.unsqueeze(-1)).squeeze(-1)
+        step_norm = torch.linalg.norm(step, dim=-1, keepdim=True)
+        theta = theta + step * torch.clamp(2.0 / (step_norm + 1e-8), max=1.0)
+    logits = torch.matmul(theta, A.T) - b + dif_offset
+    probs = torch.sigmoid(logits)
+    w = probs * (1.0 - probs) * M
+    H = torch.einsum("nj,jd,je->nde", w, A, A) + P_0 + 1e-5 * eye_d
+    cov = torch.linalg.inv(H)
+    cov = 0.5 * (cov + cov.transpose(-1, -2)) + 1e-5 * eye_d
+    L_cond = torch.linalg.cholesky(cov)
+    eps = torch.randn(n_draws, N, D, device=device, dtype=dtype)
+    draws = theta.unsqueeze(0) + torch.einsum("nij,mnj->mni", L_cond, eps)
+    return draws.cpu().numpy(), theta.cpu().numpy(), cov.cpu().numpy()
+
+
+def _sobol_gaussian_grid(n_mc, n_dims, device, dtype, seed=0):
+    """Generate low-discrepancy Sobol Quasi-Monte Carlo standard normal quadrature nodes."""
+    engine = torch.quasirandom.SobolEngine(dimension=n_dims, scramble=True, seed=seed)
+    u = engine.draw(n_mc).to(device=device, dtype=dtype)
+    u = torch.clamp(u, min=1e-5, max=1.0 - 1e-5)
+    return math.sqrt(2.0) * torch.erfinv(2.0 * u - 1.0)
+
+
+def eval_classical_mml_eap(Y, M, A_hat, b_hat, R_0, n_mc=512, seed=0):
+    """Compute marginal EAP latent trait estimates on arbitrary response matrices via QMC quadrature."""
+    with torch.no_grad():
+        device, dtype = Y.device, Y.dtype
+        n_dims = A_hat.shape[1]
+        Z_base = _sobol_gaussian_grid(n_mc, n_dims, device, dtype, seed=seed)
+        L_R = torch.linalg.cholesky(R_0 + 1e-5 * torch.eye(n_dims, device=device, dtype=dtype))
+        theta_grid = Z_base @ L_R.T
+        logits_grid = theta_grid @ A_hat.T - b_hat.unsqueeze(0)
+        log_lik = (Y * M) @ F.logsigmoid(logits_grid).T + ((1.0 - Y) * M) @ F.logsigmoid(-logits_grid).T
+        weights = torch.softmax(log_lik, dim=-1)
+        return (weights @ theta_grid).detach()
+
+
+def fit_classical_mml_em(Y, M, n_dims, n_mc=512, n_em_iters=30, lr_m=0.05, m_steps=20, seed=0):
+    """
+    Classical non-VAE Marginal Maximum Likelihood via Quasi-Monte Carlo EM (QMCEM).
+    Uses scrambled Sobol Gaussian quadrature nodes (default S=512) in the E-step and
+    expected complete-data log-likelihood maximization for (A, b) and R_0 in the M-step.
+    """
+    torch.manual_seed(seed)
+    N, J = Y.shape
+    device, dtype = Y.device, Y.dtype
+    Z_base = _sobol_gaussian_grid(n_mc, n_dims, device, dtype, seed=seed)
+
+    a_raw = nn.Parameter(torch.randn(J, n_dims, device=device, dtype=dtype) * 0.25 + 0.5)
+    b = nn.Parameter(torch.zeros(J, device=device, dtype=dtype))
+    R_0 = torch.eye(n_dims, device=device, dtype=dtype)
+    opt = torch.optim.Adam([a_raw, b], lr=lr_m)
+
+    YM = Y * M
+    O_YM = (1.0 - Y) * M
+    m_sum = M.sum() + 1e-8
+
+    for _ in range(n_em_iters):
+        L_R = torch.linalg.cholesky(R_0 + 1e-5 * torch.eye(n_dims, device=device, dtype=dtype))
+        theta_grid = Z_base @ L_R.T  # (S, D)
+        with torch.no_grad():
+            A_cur = F.softplus(a_raw) + 1e-4
+            logits_grid = theta_grid @ A_cur.T - b.unsqueeze(0)  # (S, J)
+            log_p = F.logsigmoid(logits_grid)      # (S, J)
+            log_1mp = F.logsigmoid(-logits_grid)   # (S, J)
+            log_lik = YM @ log_p.T + O_YM @ log_1mp.T  # (N, S)
+            weights = torch.softmax(log_lik, dim=-1)    # (N, S)
+            r_sj = weights.T @ YM                       # (S, J)
+            n_sj = weights.T @ M                        # (S, J)
+            post_cov = (weights.sum(dim=0).unsqueeze(1) * theta_grid).T @ theta_grid / max(N, 1)
+            diag_std = torch.sqrt(torch.clamp(torch.diag(post_cov), min=1e-4))
+            R_new = post_cov / (diag_std.unsqueeze(1) * diag_std.unsqueeze(0))
+            R_0 = 0.5 * (R_new + R_new.T)
+            R_0.fill_diagonal_(1.0)
+
+        for _ in range(m_steps):
+            opt.zero_grad()
+            A_cur = F.softplus(a_raw) + 1e-4
+            logits_grid = theta_grid @ A_cur.T - b.unsqueeze(0)
+            loss = -(r_sj * F.logsigmoid(logits_grid) + (n_sj - r_sj) * F.logsigmoid(-logits_grid)).sum() / m_sum
+            loss.backward()
+            opt.step()
+
+    A_hat = (F.softplus(a_raw) + 1e-4).detach()
+    b_hat = b.detach()
+    theta_eap = eval_classical_mml_eap(Y, M, A_hat, b_hat, R_0, n_mc=n_mc, seed=seed)
+    return A_hat, b_hat, R_0.detach(), theta_eap
+
+
+def fit_classical_mml_pca_lr(
+    Y_tr, M_tr, X_tr, Y_te, M_te, X_te, n_dims, var_threshold=0.90, n_draws=20, n_mc=512, seed=0
+):
+    """
+    Independent non-VAE Classical 2-Stage MML-PCA-LR baseline (PISA operational paradigm):
+    Stage 1: Classical QMCEM marginal item calibration (A_hat, b_hat, R_0).
+    Stage 2: PCA (>= var_threshold) + exact EM linear latent regression + conditional Laplace PVs.
+    """
+    from sklearn.decomposition import PCA
+
+    A_hat, b_hat, R_0, _ = fit_classical_mml_em(Y_tr, M_tr, n_dims, n_mc=n_mc, seed=seed)
+    X_tr_np = X_tr.detach().cpu().numpy().astype(np.float64)
+    X_te_np = X_te.detach().cpu().numpy().astype(np.float64)
+    n_bg = X_tr_np.shape[1]
+    pca = PCA(n_components=n_bg if n_bg <= 3 else var_threshold, svd_solver='full')
+    Z_tr_np = pca.fit_transform(X_tr_np)
+    Z_te_np = pca.transform(X_te_np)
+    # Add intercept column
+    Z_tr_aug = np.hstack([np.ones((Z_tr_np.shape[0], 1)), Z_tr_np]).astype(np.float32)
+    Z_te_aug = np.hstack([np.ones((Z_te_np.shape[0], 1)), Z_te_np]).astype(np.float32)
+    Z_tr_t = torch.as_tensor(Z_tr_aug, dtype=torch.float32)
+    Z_te_t = torch.as_tensor(Z_te_aug, dtype=torch.float32)
+
+    p_aug = Z_tr_t.shape[1]
+    W = torch.zeros(p_aug, n_dims, dtype=torch.float32)
+    Sigma_res = R_0.clone()
+    eye_p = torch.eye(p_aug, dtype=torch.float32)
+    eye_p[0, 0] = 0.0
+
+    # Stage 2: Exact EM for linear latent regression using conditional Laplace E-step
+    for em_it in range(10):
+        prior_mu_tr = Z_tr_t @ W
+        _, theta_map_tr, cov_tr = _conditional_laplace_draws(
+            Y_tr, M_tr, A_hat, b_hat, prior_mu_tr, Sigma_res, n_draws=1, n_newton=6, seed=seed + em_it
+        )
+        theta_t = torch.as_tensor(theta_map_tr, dtype=torch.float32)
+        cov_t = torch.as_tensor(cov_tr, dtype=torch.float32)
+        W = torch.linalg.solve(Z_tr_t.T @ Z_tr_t + 1e-3 * eye_p, Z_tr_t.T @ theta_t)
+        resid = theta_t - Z_tr_t @ W
+        Sigma_res = (resid.T @ resid + cov_t.sum(dim=0)) / max(Y_tr.shape[0], 1)
+        Sigma_res = 0.5 * (Sigma_res + Sigma_res.T) + 1e-3 * torch.eye(n_dims)
+
+    prior_mu_te = Z_te_t @ W
+    pv_te, map_te, cov_te = _conditional_laplace_draws(
+        Y_te, M_te, A_hat, b_hat, prior_mu_te, Sigma_res, n_draws=n_draws, n_newton=8, seed=seed + 100
+    )
+    return {
+        "A_hat": A_hat.cpu().numpy(),
+        "b_hat": b_hat.cpu().numpy(),
+        "R_0": R_0.cpu().numpy(),
+        "W": W.cpu().numpy(),
+        "Sigma_res": Sigma_res.cpu().numpy(),
+        "theta_map_te": map_te,
+        "pv_te": pv_te,
+        "cov_te": cov_te,
+        "pca": pca,
+    }
+
+
+def fit_classical_mml_fista_dif(
+    Y_tr, M_tr, X_tr, n_dims, l1_lambda=0.015, n_fista_iters=120, n_mc=512, Y_te=None, M_te=None, seed=0
+):
+    """
+    Classical non-VAE Stage-1 QMC-MML + exact FISTA proximal-gradient Lasso-DIF (reg-MNLFA style).
+    Eliminates AdamW sub-threshold jitter by applying exact soft-thresholding at every iteration.
+    When (Y_te, M_te) are supplied, also returns held-out test EAP estimates under the Stage-1 MML scale.
+    """
+    A_hat, b_hat, R_0, theta_eap = fit_classical_mml_em(Y_tr, M_tr, n_dims, n_mc=n_mc, seed=seed)
+    N, J = Y_tr.shape
+    K = X_tr.shape[1]
+    base_logits = theta_eap @ A_hat.T - b_hat.unsqueeze(0)  # (N, J)
+
+    # Lipschitz upper bound for logistic loss per item: 0.25 * ||X||_2^2 / N_obs_j
+    s_max = float(torch.linalg.svdvals(X_tr)[0].item())
+    n_obs_j = torch.clamp(M_tr.sum(dim=0), min=1.0)  # (J,)
+    L_j = 0.25 * (s_max ** 2) / n_obs_j + 1e-4       # (J,)
+    step_j = (1.0 / L_j).unsqueeze(1)                # (J, 1)
+
+    gamma = torch.zeros(J, K, dtype=torch.float32)
+    z = gamma.clone()
+    t = 1.0
+    for _ in range(n_fista_iters):
+        logits = base_logits + X_tr @ z.T            # (N, J)
+        err = (torch.sigmoid(logits) - Y_tr) * M_tr  # (N, J)
+        grad = (err.T @ X_tr) / n_obs_j.unsqueeze(1) # (J, K)
+        u = z - step_j * grad
+        thresh = step_j * l1_lambda
+        gamma_next = torch.sign(u) * torch.clamp(torch.abs(u) - thresh, min=0.0)
+        t_next = 0.5 * (1.0 + math.sqrt(1.0 + 4.0 * t * t))
+        z = gamma_next + ((t - 1.0) / t_next) * (gamma_next - gamma)
+        gamma = gamma_next
+        t = t_next
+
+    theta_eap_te = (
+        eval_classical_mml_eap(Y_te, M_te, A_hat, b_hat, R_0, n_mc=n_mc, seed=seed).cpu().numpy()
+        if (Y_te is not None and M_te is not None)
+        else None
+    )
+
+    return {
+        "A_hat": A_hat.cpu().numpy(),
+        "b_hat": b_hat.cpu().numpy(),
+        "R_0": R_0.cpu().numpy(),
+        "theta_eap": theta_eap.cpu().numpy(),
+        "theta_eap_te": theta_eap_te,
+        "gamma": gamma.cpu().numpy(),
+    }
 
 
 ContextMIRT = ContextMIRT_SparseDIF

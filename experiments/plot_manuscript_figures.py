@@ -1,18 +1,32 @@
+"""
+Publication-grade figure generator for all six main manuscript figures (Figs. 1-6)
+of ContextMIRT. Every numerical panel reads directly from the persisted experimental
+artifacts in results/ and preprocessed datasets in data/, ensuring 100% reproducibility.
+
+Manuscript figure mapping:
+  - Figure 1 (fig1_architecture): Conceptual ContextMIRT architecture & exact ELBO/beta-VAE objective.
+  - Figure 2 (fig2_pv_calibration): Experiment B subgroup Mean abs bias (+/-1 SD) & Rubin-t 95% CI coverage.
+  - Figure 3 (fig3_pv_correlation_scatters): TIMSS 2023 criterion concordance vs. official BSMMAT.
+  - Figure 4 (fig4_feature_attributions): Authentic TIMSS 2023 SGP & PISA 2022 SGP (QQQ+Agg-RT) attributions.
+  - Figure 5 (fig5_dif_moderation): TIMSS 2023 SGP Unregularized vs. Adaptive Proximal L1 DIF (official IEA IDs).
+  - Figure 6 (fig6_moderated_icc): TIMSS 2023 Restricted-Use item ME72045 MICC via Reckase MDISC.
+"""
+
 import os
 import sys
+import json
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
+from matplotlib.patches import FancyBboxPatch, FancyArrowPatch, Patch
 import seaborn as sns
-import pyreadstat
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
 from scipy.stats import pearsonr
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from model_context_mirt import StandardMIRT, ContextMIRT_SparseDIF, compute_feature_attributions, impute_train_median
+from model_context_mirt import ContextMIRT_SparseDIF, impute_train_median
 from preprocess_timss import TIMSS_BG_COLS
 
 plt.style.use('seaborn-v0_8-paper')
@@ -22,10 +36,10 @@ plt.rcParams.update({
     'mathtext.fontset': 'dejavusans',
     'font.size': 9.5,
     'axes.labelsize': 10,
-    'axes.titlesize': 10,
+    'axes.titlesize': 10.5,
     'axes.spines.top': False,
     'axes.spines.right': False,
-    'axes.linewidth': 0.8,
+    'axes.linewidth': 0.85,
     'xtick.labelsize': 8.5,
     'ytick.labelsize': 8.5,
     'legend.fontsize': 8.5,
@@ -38,12 +52,27 @@ ROOT_DIR = os.environ.get('CONTEXTMIRT_ROOT', os.path.abspath(os.path.join(os.pa
 DATA_DIR = os.path.join(ROOT_DIR, 'data')
 RESULTS_DIR = os.path.join(ROOT_DIR, 'results')
 MODELS_DIR = os.path.join(RESULTS_DIR, 'models_correlated')
-FIG_OUT_DIRS = [
-    os.path.join(RESULTS_DIR, 'figures'),
-]
+FIG_OUT_DIRS = [os.path.join(RESULTS_DIR, 'figures')]
+if os.environ.get('CONTEXTMIRT_MANUSCRIPT_FIGS'):
+    FIG_OUT_DIRS.append(os.environ['CONTEXTMIRT_MANUSCRIPT_FIGS'])
 _default_ds = os.path.join(ROOT_DIR, 'raw_data')
 DATASETS_DIR = os.environ.get('CONTEXTMIRT_DATA_DIR', os.environ.get('DATASETS_DIR', _default_ds))
 
+PISA_LABEL_MAP = {
+    'Mean_logRT': 'Mean_logRT (Avg. Pacing)',
+    'ISCEDP': 'ISCEDP (Program Track)',
+    'Std_logRT': 'Std_logRT (Pacing SD)',
+    'MATHEFF': 'MATHEFF (Math Efficacy)',
+    'ST001D01T': 'ST001D01T (Grade Level)',
+    'FAMCON': 'FAMCON (Math Familiarity)',
+    'HOMEPOS': 'HOMEPOS (Home Possess.)',
+    'ST004D01T': 'ST004D01T (Gender)',
+    'ESCS': 'ESCS (Socio-Econ. Index)',
+    'EXERPRAC': 'EXERPRAC (Practice Freq.)',
+    'ANXMAT': 'ANXMAT (Math Anxiety)',
+    'MATHPERS': 'MATHPERS (Math Persist.)',
+    'HISEI': 'HISEI (Parental Occup.)',
+}
 
 
 def save_both(fig, stem):
@@ -58,7 +87,7 @@ def fit_or_load_cmirt(Y, M, X_norm, weight_path, n_dims=4, seed=400):
     np.random.seed(seed)
     m = ContextMIRT_SparseDIF(Y.shape[1], n_dims, X_norm.shape[1], correlated=True)
     if weight_path and os.path.exists(weight_path):
-        m.load_state_dict(torch.load(weight_path, map_location='cpu'))
+        m.load_state_dict(torch.load(weight_path, map_location='cpu', weights_only=True))
     else:
         opt = torch.optim.AdamW(m.parameters(), lr=0.005, weight_decay=1e-4)
         Yt = torch.as_tensor(Y, dtype=torch.float32)
@@ -74,487 +103,465 @@ def fit_or_load_cmirt(Y, M, X_norm, weight_path, n_dims=4, seed=400):
     return m
 
 
-def fit_stdmirt(Y, M, n_dims=4, seed=400):
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    m = StandardMIRT(Y.shape[1], n_dims, correlated=True)
-    opt = torch.optim.AdamW(m.parameters(), lr=0.005, weight_decay=1e-4)
-    Yt = torch.as_tensor(Y, dtype=torch.float32)
-    Mt = torch.as_tensor(M, dtype=torch.float32)
-    m.train()
-    for _ in range(60):
-        opt.zero_grad()
-        l, _, _ = m.compute_loss(Yt, Mt, kl_weight=0.01)
-        l.backward()
-        opt.step()
-    m.eval()
-    return m
-
-
-def regen_fig1():
-    """Generate ContextMIRT architecture diagram (Figure 1)."""
-    from matplotlib.patches import FancyBboxPatch, FancyArrowPatch
-
-    fig, ax = plt.subplots(figsize=(12.6, 5.7))
-    ax.set_xlim(0.0, 12.6)
-    ax.set_ylim(0.0, 5.7)
+def regen_fig1_architecture():
+    """Generate Figure 1: ContextMIRT architecture diagram with exact BCE + KL + L1 objective."""
+    fig, ax = plt.subplots(figsize=(13.2, 6.2))
+    ax.set_xlim(0.0, 13.2)
+    ax.set_ylim(0.0, 6.2)
     ax.axis('off')
 
-    def draw_box(x, y, w, h, fc, ec, lw=1.0, ls='-', pad=0.04, r=0.10, zorder=3):
-        patch = FancyBboxPatch(
+    def box(x, y, w, h, fc, ec, lw=1.3, r=0.14, zorder=3):
+        p = FancyBboxPatch(
             (x, y), w, h,
-            boxstyle=f'round,pad={pad},rounding_size={r}',
-            facecolor=fc, edgecolor=ec, linewidth=lw, linestyle=ls, zorder=zorder,
+            boxstyle=f'round,pad=0.04,rounding_size={r}',
+            facecolor=fc, edgecolor=ec, linewidth=lw, zorder=zorder,
         )
-        ax.add_patch(patch)
-        return patch
+        ax.add_patch(p)
+        return p
 
-    def draw_arrow(p1, p2, ec='#333333', lw=1.15, ls='-', style='-|>', rad=0.0, ms=10, zorder=4):
-        arr = FancyArrowPatch(
+    def arrow(p1, p2, ec='#333333', lw=1.4, ls='-', rad=0.0, ms=11, zorder=4):
+        a = FancyArrowPatch(
             p1, p2,
-            arrowstyle=style,
-            mutation_scale=ms,
-            linewidth=lw,
-            linestyle=ls,
-            color=ec,
-            connectionstyle=f'arc3,rad={rad}',
-            zorder=zorder,
+            arrowstyle='-|>', mutation_scale=ms, linewidth=lw, linestyle=ls,
+            color=ec, connectionstyle=f'arc3,rad={rad}', zorder=zorder,
         )
-        ax.add_patch(arr)
-        return arr
+        ax.add_patch(a)
+        return a
 
-    # Orthogonal dashed DIF path routed along the top branch
-    ax.plot([1.22, 1.22, 11.02], [4.54, 5.36, 5.36], linestyle=(0, (4, 3)), linewidth=1.2, color='#2F7A6D', zorder=2)
-    draw_arrow((11.02, 5.36), (11.02, 3.54), ec='#2F7A6D', lw=1.2, ls=(0, (4, 3)), ms=10, zorder=4)
+    # Top curved sparse DIF moderation path
+    arrow((1.8, 5.42), (11.2, 5.42), ec='#1B6B46', lw=1.45, ls='--', rad=-0.09, ms=11, zorder=2)
     ax.text(
-        6.10, 5.42,
-        r'Sparse DIF path: $\boldsymbol{\gamma}_j^\top \mathbf{X}_i$ ($L_1$-regularized $\mathbf{\Gamma}$, majority invariance)',
-        ha='center', va='center', fontsize=8.3, color='#2F7A6D', fontweight='bold',
+        6.50, 5.83,
+        r'Sparse DIF Moderation Path ($\boldsymbol{\gamma}_j^T \mathbf{X}_i$)',
+        ha='center', va='center', fontsize=9.2, fontweight='bold', color='#1B6B46',
         bbox=dict(boxstyle='round,pad=0.18', facecolor='#FFFFFF', edgecolor='none'),
         zorder=5,
     )
 
-    # Branch enclosures
-    draw_box(2.58, 3.30, 5.74, 1.78, fc='#F3F6FA', ec='#2B4C7E', lw=0.95, ls='--', pad=0.03, r=0.12, zorder=1)
+    # Examinee Context
+    box(0.25, 4.10, 2.55, 1.32, fc='#EAF1FA', ec='#205A99')
+    ax.text(1.525, 5.02, 'Examinee Context', ha='center', va='center', fontsize=9.8, fontweight='bold', color='#103052')
+    ax.text(1.525, 4.52, 'Background & Paradata\n' + r'$\mathbf{X}_i \in \mathbb{R}^{d_{\mathrm{bg}}}$',
+            ha='center', va='center', fontsize=8.4, color='#222222')
+
+    # Conditional Neural Prior
+    box(3.30, 4.10, 3.15, 1.32, fc='#EAF1FA', ec='#205A99')
+    ax.text(4.875, 5.02, 'Conditional Neural Prior', ha='center', va='center', fontsize=9.8, fontweight='bold', color='#103052')
+    ax.text(4.875, 4.52,
+            r'MLP $[128, 64]$ Tanh + Cholesky $\mathbf{L}_R$' + '\n' +
+            r'$p(\boldsymbol{\theta}_i \mid \mathbf{X}_i) = \mathcal{N}(\boldsymbol{\mu}_0(\mathbf{X}_i), \boldsymbol{\Sigma}_0(\mathbf{X}_i))$',
+            ha='center', va='center', fontsize=8.3, color='#222222')
+
+    # Response Input
+    box(0.25, 1.72, 2.55, 1.40, fc='#FDF2E9', ec='#B85D19')
+    ax.text(1.525, 2.72, 'Response Input', ha='center', va='center', fontsize=9.8, fontweight='bold', color='#5C2C06')
+    ax.text(1.525, 2.18, 'Masked Responses\n' + r'$\mathbf{Z}_i = [\mathbf{Y}_i \odot \mathbf{M}_i \,\|\, \mathbf{M}_i]$',
+            ha='center', va='center', fontsize=8.4, color='#222222')
+
+    # Response-Only Encoder
+    box(3.30, 1.72, 3.15, 1.40, fc='#FDF2E9', ec='#B85D19')
+    ax.text(4.875, 2.72, 'Response-Only Encoder', ha='center', va='center', fontsize=9.8, fontweight='bold', color='#5C2C06')
+    ax.text(4.875, 2.18,
+            r'MLP $2J \to 256 \to 128 \to (\boldsymbol{\mu}_q, \mathbf{L}_q)$' + '\n' +
+            r'$q_\phi(\boldsymbol{\theta}_i \mid \mathbf{Z}_i)$ ($\mathbf{X}_i$ excluded)',
+            ha='center', va='center', fontsize=8.3, color='#222222')
+
+    # Correlated Latent Trait
+    box(7.00, 2.86, 2.40, 1.32, fc='#F4ECF7', ec='#763A8E')
+    ax.text(8.20, 3.80, 'Correlated Latent Trait', ha='center', va='center', fontsize=9.6, fontweight='bold', color='#3E1B4D')
+    ax.text(8.20, 3.28,
+            r'$\boldsymbol{\theta}_i = \boldsymbol{\mu}_q + \mathbf{L}_q \boldsymbol{\varepsilon}$' + '\n' +
+            r'$\mathcal{D}_{\mathrm{KL}}(q_\phi \,\parallel\, p(\boldsymbol{\theta}_i \mid \mathbf{X}_i))$',
+            ha='center', va='center', fontsize=8.4, color='#222222')
+
+    # Logistic MIRT + DIF Decoder
+    box(9.92, 3.80, 3.03, 1.66, fc='#EAF7F0', ec='#1B6B46')
+    ax.text(11.435, 5.06, 'Logistic MIRT + DIF Decoder', ha='center', va='center', fontsize=9.6, fontweight='bold', color='#0F3F29')
+    ax.text(11.435, 4.38,
+            r'$\eta_{ij} = \mathbf{a}_j^T \boldsymbol{\theta}_i - b_j + \boldsymbol{\gamma}_j^T \mathbf{X}_i$' + '\n' +
+            r'$L_1$ / Adaptive Proximal $L_1$ on $\mathbf{\Gamma}$' + '\n' +
+            r'Optional Confirmatory $\mathbf{Q}$-Mask',
+            ha='center', va='center', fontsize=8.3, color='#222222')
+
+    # Test-Time Scoring & PVs
+    box(9.92, 1.36, 3.03, 1.78, fc='#FEF9E7', ec='#B7860B')
+    ax.text(11.435, 2.74, 'Test-Time Scoring & PVs', ha='center', va='center', fontsize=9.6, fontweight='bold', color='#5C4202')
+    ax.text(11.435, 1.98,
+            r'Mode 1: Amortized $q_\phi(\boldsymbol{\theta}_i \mid \mathbf{Z}_i)$' + '\n' +
+            r'Mode 2: Cond. Laplace $p(\boldsymbol{\theta}_i \mid \mathbf{Y}_i, \mathbf{M}_i, \mathbf{X}_i)$' + '\n' +
+            r'8-Step Newton $\to$ $M$-PV Rubin-$t_{\nu_M}$',
+            ha='center', va='center', fontsize=8.2, color='#222222')
+
+    # Connectors
+    arrow((2.84, 4.76), (3.26, 4.76), ec='#205A99')
+    arrow((2.84, 2.42), (3.26, 2.42), ec='#B85D19')
+    arrow((6.49, 4.50), (6.96, 3.82), ec='#205A99', ls='--')
+    arrow((6.49, 2.72), (6.96, 3.24), ec='#B85D19')
+    arrow((9.44, 3.68), (9.88, 4.42), ec='#1B6B46')
+    arrow((11.435, 3.76), (11.435, 3.18), ec='#B7860B')
+    ax.text(11.98, 3.47, r'$(\hat{\mathbf{A}}, \hat{\mathbf{b}}, \hat{\mathbf{\Gamma}})$',
+            ha='center', va='center', fontsize=8.4, fontweight='bold', color='#9A7209')
+
+    # Dotted prior path to test-time Laplace
+    ax.plot([6.49, 6.72, 6.72, 9.86], [4.30, 4.30, 2.46, 2.46], linestyle=':', linewidth=1.35, color='#205A99', zorder=2)
+    arrow((9.76, 2.46), (9.88, 2.46), ec='#205A99', ls=':')
+    ax.text(8.25, 2.60, r'Prior $p(\boldsymbol{\theta}_i \mid \mathbf{X}_i)$', ha='center', va='center', fontsize=8.1, color='#205A99')
+
+    # Dashed response-only init path to test-time Laplace
+    arrow((6.49, 1.98), (9.88, 1.98), ec='#B7860B', ls='--')
+    ax.text(8.25, 1.82, r'$q_\phi$ init & $(\mathbf{Y}_i, \mathbf{M}_i)$', ha='center', va='center', fontsize=8.1, color='#9A7209')
+
+    # Bottom training objective bar (exact BCE + KL + L1)
+    box(0.25, 0.16, 12.70, 0.92, fc='#F7F9FB', ec='#5D6D7E', lw=1.1, r=0.12)
     ax.text(
-        5.45, 4.94, 'Correlated conditional prior branch',
-        ha='center', va='center', fontsize=8.8, fontweight='bold', color='#2B4C7E', zorder=5,
-    )
-
-    draw_box(2.58, 0.78, 5.74, 1.66, fc='#FAF3F3', ec='#8C3B3B', lw=0.95, ls='--', pad=0.03, r=0.12, zorder=1)
-    ax.text(
-        5.45, 0.92, r'Amortized variational posterior branch (covariates $\mathbf{X}_i$ excluded)',
-        ha='center', va='center', fontsize=8.8, fontweight='bold', color='#8C3B3B', zorder=5,
-    )
-
-    # Neutral input cards
-    draw_box(0.28, 3.68, 1.88, 0.84, fc='#FFFFFF', ec='#444444', lw=1.0)
-    ax.text(1.22, 4.24, 'Background / paradata\ncovariates', ha='center', va='center',
-            fontsize=8.4, fontweight='bold', color='#1A1A1A', zorder=5)
-    ax.text(1.22, 3.84, r'$\mathbf{X}_i \in \mathbb{R}^{d_{\mathrm{bg}}}$', ha='center', va='center',
-            fontsize=8.5, color='#333333', zorder=5)
-
-    draw_box(0.28, 1.18, 1.88, 0.88, fc='#FFFFFF', ec='#444444', lw=1.0)
-    ax.text(1.22, 1.78, 'Masked item responses', ha='center', va='center',
-            fontsize=8.4, fontweight='bold', color='#1A1A1A', zorder=5)
-    ax.text(1.22, 1.40, r'$\mathbf{Z}_i = [\mathbf{Y}_i \odot \mathbf{M}_i,\, \mathbf{M}_i] \in \mathbb{R}^{2J}$',
-            ha='center', va='center', fontsize=7.9, color='#333333', zorder=5)
-
-    # Prior MLP + Shared L_R + Prior Distribution
-    draw_box(2.74, 3.74, 2.58, 0.98, fc='#FFFFFF', ec='#2B4C7E', lw=1.1)
-    ax.text(4.03, 4.48, 'Conditional neural prior', ha='center', va='center',
-            fontsize=8.5, fontweight='bold', color='#2B4C7E', zorder=5)
-    ax.text(4.03, 4.19, r'Tanh MLP: $d_{\mathrm{bg}} \to 128 \to 64 \to 2D$', ha='center', va='center',
-            fontsize=7.7, color='#222222', zorder=5)
-    ax.text(4.03, 3.90, r'Outputs: $(\boldsymbol{\mu}_0(\mathbf{X}_i),\, \log \boldsymbol{\sigma}_0^2(\mathbf{X}_i))$',
-            ha='center', va='center', fontsize=7.6, color='#444444', zorder=5)
-
-    draw_box(5.68, 3.74, 2.48, 0.98, fc='#FFFFFF', ec='#2B4C7E', lw=1.1)
-    ax.text(6.92, 4.48, 'Prior distribution', ha='center', va='center',
-            fontsize=8.5, fontweight='bold', color='#2B4C7E', zorder=5)
-    ax.text(6.92, 4.19, r'$p(\boldsymbol{\theta}_i \mid \mathbf{X}_i) = \mathcal{N}(\boldsymbol{\mu}_0,\, \boldsymbol{\Sigma}_0)$',
-            ha='center', va='center', fontsize=8.0, color='#1A1A1A', zorder=5)
-    ax.text(6.92, 3.90, r'$\boldsymbol{\Sigma}_0 = \mathrm{diag}(\boldsymbol{\sigma}_0)\mathbf{R}_0\mathrm{diag}(\boldsymbol{\sigma}_0)$',
-            ha='center', va='center', fontsize=7.5, color='#444444', zorder=5)
-
-    draw_box(3.04, 3.36, 2.20, 0.24, fc='#FFFFFF', ec='#C47B2B', lw=0.95, pad=0.02, r=0.06)
-    ax.text(4.14, 3.48, r'Shared Cholesky $\mathbf{L}_R$ ($\mathbf{R}_0 = \mathbf{L}_R \mathbf{L}_R^\top$)',
-            ha='center', va='center', fontsize=7.3, color='#8F5414', zorder=5)
-    draw_arrow((5.30, 3.48), (6.36, 3.69), ec='#C47B2B', lw=1.0, ms=8, rad=0.14)
-
-    # Posterior Encoder + Posterior Distribution
-    draw_box(2.74, 1.18, 2.58, 1.00, fc='#FFFFFF', ec='#8C3B3B', lw=1.1)
-    ax.text(4.03, 1.94, 'Amortized posterior encoder', ha='center', va='center',
-            fontsize=8.5, fontweight='bold', color='#8C3B3B', zorder=5)
-    ax.text(4.03, 1.64, r'ReLU MLP: $2J \to 256 \to 128 \to 2D + \frac{D(D-1)}{2}$',
-            ha='center', va='center', fontsize=7.5, color='#222222', zorder=5)
-    ax.text(4.03, 1.34, r'Shared weights $\phi$ ($O(1)$ in $N$)',
-            ha='center', va='center', fontsize=7.6, color='#444444', zorder=5)
-
-    draw_box(5.68, 1.20, 2.48, 0.96, fc='#FFFFFF', ec='#8C3B3B', lw=1.1)
-    ax.text(6.92, 1.92, 'Posterior distribution', ha='center', va='center',
-            fontsize=8.5, fontweight='bold', color='#8C3B3B', zorder=5)
-    ax.text(6.92, 1.62, r'$q_\phi(\boldsymbol{\theta}_i \mid \mathbf{Z}_i) = \mathcal{N}(\boldsymbol{\mu}_q,\, \boldsymbol{\Sigma}_q)$',
-            ha='center', va='center', fontsize=8.0, color='#1A1A1A', zorder=5)
-    ax.text(6.92, 1.34, r'$\boldsymbol{\Sigma}_q = \mathbf{L}_q \mathbf{L}_q^\top$ (full Cholesky)',
-            ha='center', va='center', fontsize=7.6, color='#444444', zorder=5)
-
-    draw_arrow((2.21, 4.10), (2.68, 4.22), ec='#333333', lw=1.15)
-    draw_arrow((2.21, 1.62), (2.68, 1.68), ec='#333333', lw=1.15)
-    draw_arrow((5.38, 4.23), (5.62, 4.23), ec='#2B4C7E', lw=1.15)
-    draw_arrow((5.38, 1.68), (5.62, 1.68), ec='#8C3B3B', lw=1.15)
-
-    # KL divergence bridge
-    draw_arrow((6.92, 3.68), (6.92, 2.22), ec='#555555', lw=1.1, ls='--', style='<->', ms=9)
-    ax.text(
-        6.92, 2.94,
-        'Analytic correlated KL\n' + r'$\beta\,\mathcal{D}_{\mathrm{KL}}(q_\phi \parallel p)$ (triangular solve)',
-        ha='center', va='center', fontsize=7.8, fontweight='bold', color='#333333',
-        bbox=dict(boxstyle='round,pad=0.20', facecolor='#FFFFFF', edgecolor='#BBBBBB', linewidth=0.8),
-        zorder=5,
-    )
-
-    # Latent trait & plausible values branch
-    draw_box(8.66, 2.66, 1.12, 0.88, fc='#F7F8FA', ec='#444444', lw=1.05)
-    ax.text(9.22, 3.24, 'Latent trait', ha='center', va='center',
-            fontsize=8.3, fontweight='bold', color='#1A1A1A', zorder=5)
-    ax.text(9.22, 2.90, r'$\boldsymbol{\theta}_i \in \mathbb{R}^D$', ha='center', va='center',
-            fontsize=8.8, color='#222222', zorder=5)
-
-    draw_arrow((8.22, 1.72), (9.16, 2.60), ec='#333333', lw=1.15, rad=-0.16)
-    ax.text(
-        8.45, 2.26,
-        'Reparameterization\n' + r'$\boldsymbol{\mu}_q + \mathbf{L}_q\boldsymbol{\varepsilon}_i$',
-        ha='center', va='center', fontsize=7.3, color='#222222',
-        bbox=dict(boxstyle='round,pad=0.12', facecolor='#FFFFFF', edgecolor='none'),
-        zorder=5,
-    )
-
-    draw_box(8.38, 0.88, 1.68, 0.84, fc='#FFFFFF', ec='#666666', lw=0.9, ls='--')
-    ax.text(9.22, 1.50, r'$M$-draw plausible values', ha='center', va='center',
-            fontsize=7.4, fontweight='bold', color='#333333', zorder=5)
-    ax.text(9.22, 1.26, r'Amortized $q_\phi$ or test-time', ha='center', va='center',
-            fontsize=6.9, color='#444444', zorder=5)
-    ax.text(9.22, 1.03, r'Laplace $p(\boldsymbol{\theta}_i\mid\mathbf{Y}_i,\mathbf{X}_i)$', ha='center', va='center',
-            fontsize=6.9, color='#2B4C7E', zorder=5)
-    draw_arrow((9.22, 2.60), (9.22, 1.78), ec='#666666', lw=1.0, ls='--', ms=9)
-
-    # Sparse moderation MIRT decoder
-    draw_box(10.14, 2.48, 1.78, 0.98, fc='#F1F7F5', ec='#2F7A6D', lw=1.15)
-    ax.text(11.03, 3.18, 'Sparse moderation\nMIRT decoder', ha='center', va='center',
-            fontsize=8.3, fontweight='bold', color='#1E564C', zorder=5)
-    ax.text(11.03, 2.70, r'$\sigma(\mathbf{a}_j^\top \boldsymbol{\theta}_i - b_j + \boldsymbol{\gamma}_j^\top \mathbf{X}_i)$',
-            ha='center', va='center', fontsize=8.0, color='#1A1A1A', zorder=5)
-
-    draw_arrow((9.84, 3.06), (10.08, 2.98), ec='#333333', lw=1.15)
-    draw_arrow((11.98, 2.97), (12.24, 2.97), ec='#333333', lw=1.15, ms=9)
-    ax.text(12.28, 2.97, r'$\hat{P}(Y_{ij}=1)$', ha='left', va='center',
-            fontsize=8.4, fontweight='bold', color='#1A1A1A', zorder=5)
-
-    # Objective summary at bottom
-    ax.text(
-        6.30, 0.28,
-        r'$\beta$-VAE training loss:  $\frac{1}{|\Omega|}\mathcal{L}_{\mathrm{recon}} + \frac{\beta}{N}\sum_{i=1}^N \mathcal{D}_{\mathrm{KL}}(q_\phi \parallel p) + \frac{\lambda_{\mathrm{dif}}}{J\cdot d_{\mathrm{bg}}}\|\mathbf{\Gamma}\|_1$',
-        ha='center', va='center', fontsize=8.3, color='#222222', zorder=5,
+        6.60, 0.62,
+        r'Training Objective:   Strict Marginal ELBO ($\beta_{\mathrm{eff}}=1$):  '
+        r'$\mathcal{L} = \frac{1}{N}\sum_i \left[\sum_{j\in\Omega_i}\mathrm{BCE}(Y_{ij}, p_{ij}) + \mathcal{D}_{\mathrm{KL}}(q_\phi \parallel p)\right] + \frac{\lambda_{\mathrm{dif}}}{J d_{\mathrm{bg}}}\|\mathbf{\Gamma}\|_1$'
+        r'   |   $\beta$-VAE Option: $\frac{1}{|\Omega|}\sum\mathrm{BCE} + \frac{\beta}{N}\sum\mathcal{D}_{\mathrm{KL}}$',
+        ha='center', va='center', fontsize=8.35, color='#1C2833',
     )
 
     plt.tight_layout()
     save_both(fig, 'fig1_architecture')
     plt.close(fig)
-    print('Saved Fig 1.')
+    print('Saved Fig 1 (fig1_architecture).')
 
 
-def regen_fig3():
-    d_t = np.load(os.path.join(DATA_DIR, 'timss_sgp_context.npz'))
-    Xt = StandardScaler().fit_transform(impute_train_median(d_t['X']))
-    m_t = fit_or_load_cmirt(d_t['Y'], d_t['Mask'], Xt, os.path.join(MODELS_DIR, 'timss_sgp_context_C-MIRT.pt'))
-    w_t = compute_feature_attributions(m_t, torch.as_tensor(Xt, dtype=torch.float32))
+def regen_fig2_pv_calibration():
+    """Generate Figure 2 (fig2_pv_calibration): Subgroup Mean Bias (+/-1 SD) & 95% CI Coverage."""
+    sim = json.load(open(os.path.join(RESULTS_DIR, 'simulation_results.json')))
+    ext = json.load(open(os.path.join(RESULTS_DIR, 'external_benchmarks.json')))
 
-    column_to_label = {}
-    sav_t = os.path.join(DATASETS_DIR, 'bsasgpm8.sav')
-    if os.path.exists(sav_t):
-        _, meta_t = pyreadstat.read_sav(sav_t, row_limit=1)
-        column_to_label = meta_t.column_names_to_labels
+    s50 = sim['experiment_b_highdim_subgroup_pv']['d_bg_50']['plausible_values_20_by_model']
+    s85 = sim['experiment_b_highdim_subgroup_pv']['d_bg_50_sparse85']['plausible_values_20_by_model']
+    e50 = ext['exp_b_external']['d50_sp50']['pv_20']
+    e85 = ext['exp_b_external']['d50_sp85']['pv_20']
 
-    top_sci = [idx for idx in np.argsort(w_t)[::-1] if TIMSS_BG_COLS[idx].startswith('SE')][:4]
-    age_idx = TIMSS_BG_COLS.index('BSDAGE')
-    sel_t = top_sci + [age_idx]
-
-    t_labels, t_vals, t_cols = [], [], []
-    for idx in sel_t:
-        cname = TIMSS_BG_COLS[idx]
-        lbl = column_to_label.get(cname, cname)
-        if len(lbl) > 28:
-            lbl = lbl[:25] + '...'
-        t_labels.append(f'{lbl}\n({cname})')
-        t_vals.append(float(w_t[idx]))
-        t_cols.append('#2B4C7E' if cname.startswith('SE') else '#C47B2B')
-
-    # PISA Singapore: Agg-RT [Std_logRT, Mean_logRT] and top Item-RTs
-    d_p = np.load(os.path.join(DATA_DIR, 'pisa_sgp_itemrt_context.npz'))
-    Xp_agg = StandardScaler().fit_transform(impute_train_median(d_p['X_agg']))
-    m_p_agg = fit_or_load_cmirt(d_p['Y'], d_p['Mask'], Xp_agg, None)
-    w_p_agg = compute_feature_attributions(m_p_agg, torch.as_tensor(Xp_agg, dtype=torch.float32))
-
-    Xp_item = StandardScaler().fit_transform(impute_train_median(d_p['X']))
-    m_p_item = fit_or_load_cmirt(d_p['Y'], d_p['Mask'], Xp_item, os.path.join(MODELS_DIR, 'pisa_sgp_itemrt_context_C-MIRT.pt'))
-    w_p_item = compute_feature_attributions(m_p_item, torch.as_tensor(Xp_item, dtype=torch.float32))
-    rt_names = d_p['rt_cols'].tolist()
-    top_rt_idx = np.argsort(w_p_item)[::-1][:5]
-
-    fig, axes = plt.subplots(1, 2, figsize=(11.4, 4.5))
-    bars1 = axes[0].barh(t_labels, t_vals, color=t_cols, edgecolor='#333333', linewidth=0.6, height=0.56)
-    axes[0].set_title('a  TIMSS 2023 Singapore (99 covariates)', loc='left', fontweight='bold', fontsize=10.2, pad=8)
-    axes[0].set_xlabel('Relative attribution weight (%)')
-    axes[0].set_xlim(0, 3.25)
-    axes[0].invert_yaxis()
-    axes[0].grid(axis='x', linestyle='--', alpha=0.35)
-    for b in bars1:
-        w = b.get_width()
-        axes[0].text(w + 0.06, b.get_y() + b.get_height()/2, f'{w:.2f}%', va='center', ha='left', fontsize=8.3)
-    axes[0].legend(handles=[
-        Patch(facecolor='#2B4C7E', edgecolor='#333333', linewidth=0.6, label='Co-administered science items'),
-        Patch(facecolor='#C47B2B', edgecolor='#333333', linewidth=0.6, label='Demographic covariate'),
-    ], loc='upper center', bbox_to_anchor=(0.45, -0.20), ncol=2, frameon=False, fontsize=8.3)
-
-    p_labels = ['Response time SD\n(Std_logRT)', 'Mean response time\n(Mean_logRT)']
-    p_vals = [float(w_p_agg[0]), float(w_p_agg[1])]
-    p_order = np.argsort(p_vals)[::-1]
-    p_labels = [p_labels[i] for i in p_order]
-    p_vals = [p_vals[i] for i in p_order]
-    bars2 = axes[1].barh(p_labels, p_vals, color=['#2F7A6D', '#85B4AA'], edgecolor='#333333', linewidth=0.6, height=0.36)
-    axes[1].set_title('b  PISA 2022 Singapore (summary timing)', loc='left', fontweight='bold', fontsize=10.2, pad=8)
-    axes[1].set_xlabel('Relative attribution weight (%)')
-    axes[1].set_xlim(0, 82)
-    axes[1].invert_yaxis()
-    axes[1].grid(axis='x', linestyle='--', alpha=0.35)
-    for b in bars2:
-        w = b.get_width()
-        axes[1].text(w + 1.2, b.get_y() + b.get_height()/2, f'{w:.2f}%', va='center', ha='left', fontsize=8.5)
-
-    fig.subplots_adjust(wspace=0.45, bottom=0.23, top=0.88, left=0.19, right=0.97)
-    save_both(fig, 'fig3_feature_attributions')
-    plt.close(fig)
-
-    print('FIG3 TIMSS top:', list(zip(t_labels, [round(x, 2) for x in t_vals])))
-    print('FIG3 PISA Agg-RT:', list(zip(p_labels, [round(x, 2) for x in p_vals])))
-    print('FIG3 PISA Top Item-RT:', [(rt_names[i], round(float(w_p_item[i]), 3)) for i in top_rt_idx])
-
-
-def regen_fig6():
-    d_p = np.load(os.path.join(DATA_DIR, 'pisa_sgp_itemrt_context.npz'))
-    Xp = StandardScaler().fit_transform(impute_train_median(d_p['X_agg']))
-    Yp = torch.as_tensor(d_p['Y'], dtype=torch.float32)
-    Mp = torch.as_tensor(d_p['Mask'], dtype=torch.float32)
-    Xp_t = torch.as_tensor(Xp, dtype=torch.float32)
-
-    m_std = fit_stdmirt(d_p['Y'], d_p['Mask'])
-    m_cmirt = fit_or_load_cmirt(d_p['Y'], d_p['Mask'], Xp, None)
-
-    with torch.no_grad():
-        _, _, std_logvar, _ = m_std(Yp, Mp)
-        std_vars = torch.exp(std_logvar).mean(dim=1).numpy()
-        _, _, cm_logvar, _, _, _ = m_cmirt(Yp, Mp, Xp_t)
-        cm_vars = torch.exp(cm_logvar).mean(dim=1).numpy()
-
-    std_mean = float(np.mean(std_vars))
-    cm_mean = float(np.mean(cm_vars))
-    red = (std_mean - cm_mean) / std_mean * 100.0
-
-    fig, ax = plt.subplots(figsize=(6.8, 4.3))
-    sns.kdeplot(std_vars, fill=True, color='#A63A3A', label=f'STD-MIRT (mean dispersion = {std_mean:.4f})', alpha=0.24, linewidth=1.6, ax=ax)
-    sns.kdeplot(cm_vars, fill=True, color='#2B4C7E', label=f'C-MIRT (mean dispersion = {cm_mean:.4f})', alpha=0.28, linewidth=1.6, ax=ax)
-    ax.axvline(std_mean, color='#A63A3A', linestyle='--', linewidth=1.1, alpha=0.85)
-    ax.axvline(cm_mean, color='#2B4C7E', linestyle='--', linewidth=1.1, alpha=0.85)
-    ax.set_xlabel(r'Variational posterior dispersion ($\bar{\sigma}_{q}^2$)')
-    ax.set_ylabel('Kernel density')
-    ax.grid(True, linestyle='--', alpha=0.35)
-    ax.legend(loc='upper right', frameon=False)
-    plt.tight_layout()
-    save_both(fig, 'fig6_posterior_shrinkage')
-    plt.close(fig)
-    print(f'FIG6 PISA SGP Posterior Var: STD={std_mean:.4f}, C-MIRT={cm_mean:.4f}, Reduction={red:.2f}%')
-
-
-def inspect_timss_sgp_shrinkage_and_case():
-    d_t = np.load(os.path.join(DATA_DIR, 'timss_sgp_context.npz'))
-    Xt = StandardScaler().fit_transform(impute_train_median(d_t['X']))
-    Yt = torch.as_tensor(d_t['Y'], dtype=torch.float32)
-    Mt = torch.as_tensor(d_t['Mask'], dtype=torch.float32)
-    Xt_t = torch.as_tensor(Xt, dtype=torch.float32)
-
-    m_std = fit_stdmirt(d_t['Y'], d_t['Mask'])
-    m_cm = fit_or_load_cmirt(d_t['Y'], d_t['Mask'], Xt, os.path.join(MODELS_DIR, 'timss_sgp_context_C-MIRT.pt'))
-
-    with torch.no_grad():
-        _, _, std_lv, _ = m_std(Yt, Mt)
-        _, cm_mu, cm_lv, cm_pmu, cm_plv, _ = m_cm(Yt, Mt, Xt_t)
-        std_vars = torch.exp(std_lv).mean(dim=1).numpy()
-        cm_vars = torch.exp(cm_lv).mean(dim=1).numpy()
-        cm_pvars = torch.exp(cm_plv).mean(dim=1).numpy()
-
-    std_m, cm_m = float(std_vars.mean()), float(cm_vars.mean())
-    print(f'TIMSS SGP Pop Var: STD={std_m:.4f}, C-MIRT={cm_m:.4f}, Reduction={(std_m - cm_m)/std_m*100:.2f}%')
-
-    # Case study items and students (using IEA Restricted-Use item ME72045)
-    info = pd.read_excel(os.path.join(DATASETS_DIR, 'T23_ItemInformation_G8.xlsx'))
-    math_info = info[info['Block'].str.contains('B_M', na=False)].copy()
-    unique_items = sorted(math_info['Item ID'].unique().tolist())
-    item_to_id = {iid: i for i, iid in enumerate(unique_items)}
-
-    gamma_mat = m_cm.gamma.detach().numpy()
-    b_vec = m_cm.b.detach().numpy()
-    a_mat = m_cm.a.detach().numpy()
-
-    idx_t = item_to_id['ME72045']
-    g_t = gamma_mat[idx_t]
-    f_t = int(np.argmax(np.abs(g_t)))
-    print(f'ME72045 (idx={idx_t}): b={b_vec[idx_t]:.4f}, a={[round(float(v),3) for v in a_mat[idx_t]]}, mean_a={a_mat[idx_t].mean():.4f}, top_feat={TIMSS_BG_COLS[f_t]} ({g_t[f_t]:.4f})')
-
-    top_idx = np.argsort(np.abs(gamma_mat).max(axis=1))[::-1][:5]
-    for i in top_idx:
-        fi = int(np.argmax(np.abs(gamma_mat[i])))
-        print(f'  Top DIF {unique_items[i]}: gamma={gamma_mat[i,fi]:.4f} on {TIMSS_BG_COLS[fi]}')
-
-    # Recover exact anonymized public IDSTUD codes aligned with preprocessing row filter
-    idstud_list = None
-    sav_t = os.path.join(DATASETS_DIR, 'bsasgpm8.sav')
-    if os.path.exists(sav_t):
-        df_raw, _ = pyreadstat.read_sav(sav_t)
-        math_cols_in_df = [c for c in unique_items if c in df_raw.columns]
-        valid_counts = df_raw[math_cols_in_df].notna().sum(axis=1)
-        df_f = df_raw[valid_counts >= 3].copy().reset_index(drop=True)
-        idstud_list = df_f['IDSTUD'].astype(int).tolist()
-
-    bsmmat = d_t['bsmmat']
-    Y, M = d_t['Y'], d_t['Mask']
-    adm_c = np.where((M[:, idx_t] == 1) & (Y[:, idx_t] == 1))[0]
-    adm_w = np.where((M[:, idx_t] == 1) & (Y[:, idx_t] == 0))[0]
-    sA = int(adm_c[np.argmax(bsmmat[adm_c])])
-    sB = int(adm_w[np.argmin(bsmmat[adm_w])])
-    for tag, idx in [('Student A', sA), ('Student B', sB)]:
-        obs_acc = float(Y[idx, M[idx] == 1].mean())
-        red_pct = (std_vars[idx] - cm_vars[idx]) / std_vars[idx] * 100.0
-        sid = idstud_list[idx] if idstud_list is not None else idx
-        print(f'{tag} (IDSTUD={sid}, PV={bsmmat[idx]:.2f}, acc={obs_acc:.1%}): prior_mu={np.round(cm_pmu[idx].numpy(), 3).tolist()}, prior_var={cm_pvars[idx]:.4f}, post_mu={np.round(cm_mu[idx].numpy(), 3).tolist()}, cm_var={cm_vars[idx]:.4f}, std_var={std_vars[idx]:.4f}, red={red_pct:.2f}%')
-
-
-def regen_fig2_fig4_fig5():
-    # Fig 2: TIMSS PV scatters using Correlated C-MIRT
-    fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.0))
-    countries = [
-        ('a', 'Singapore', 'timss_sgp_context.npz', '#2B4C7E', axes[0]),
-        ('b', 'United States', 'timss_usa_context.npz', '#2F7A6D', axes[1]),
-        ('c', 'Chile', 'timss_chl_context.npz', '#C47B2B', axes[2]),
+    labels = [
+        'EAP\n(Amort. $q_\\phi$)',
+        'Amort. $q_\\phi$\n20-PV',
+        'Classical\nMML-PCA-LR',
+        'C-MIRT ($\\beta$-VAE)\nCond. Laplace',
+        'C-MIRT (Strict)\nCond. Laplace',
     ]
-    for p_lbl, c_title, fname, color, ax in countries:
+
+    bias_50 = [
+        s50['C-MIRT']['eap_abs_bias_mean']['mean'],
+        s50['C-MIRT']['pv_abs_bias_mean']['mean'],
+        e50['MML-PCA-LR']['pv_abs_bias_mean']['mean'],
+        s50['C-MIRT-CondPV']['pv_abs_bias_mean']['mean'],
+        e50['C-MIRT-StrictELBO-CondPV']['pv_abs_bias_mean']['mean'],
+    ]
+    bias_50_sd = [
+        s50['C-MIRT']['eap_abs_bias_mean']['sd'],
+        s50['C-MIRT']['pv_abs_bias_mean']['sd'],
+        e50['MML-PCA-LR']['pv_abs_bias_mean']['sd'],
+        s50['C-MIRT-CondPV']['pv_abs_bias_mean']['sd'],
+        e50['C-MIRT-StrictELBO-CondPV']['pv_abs_bias_mean']['sd'],
+    ]
+    bias_85 = [
+        s85['C-MIRT']['eap_abs_bias_mean']['mean'],
+        s85['C-MIRT']['pv_abs_bias_mean']['mean'],
+        e85['MML-PCA-LR']['pv_abs_bias_mean']['mean'],
+        s85['C-MIRT-CondPV']['pv_abs_bias_mean']['mean'],
+        e85['C-MIRT-StrictELBO-CondPV']['pv_abs_bias_mean']['mean'],
+    ]
+    bias_85_sd = [
+        s85['C-MIRT']['eap_abs_bias_mean']['sd'],
+        s85['C-MIRT']['pv_abs_bias_mean']['sd'],
+        e85['MML-PCA-LR']['pv_abs_bias_mean']['sd'],
+        s85['C-MIRT-CondPV']['pv_abs_bias_mean']['sd'],
+        e85['C-MIRT-StrictELBO-CondPV']['pv_abs_bias_mean']['sd'],
+    ]
+
+    cov_50 = [
+        s50['C-MIRT']['eap_cov_mean']['mean'] * 100.0,
+        s50['C-MIRT']['pv_cov_mean']['mean'] * 100.0,
+        e50['MML-PCA-LR']['pv_cov_mean']['mean'] * 100.0,
+        s50['C-MIRT-CondPV']['pv_cov_mean']['mean'] * 100.0,
+        e50['C-MIRT-StrictELBO-CondPV']['pv_cov_mean']['mean'] * 100.0,
+    ]
+    cov_85 = [
+        s85['C-MIRT']['eap_cov_mean']['mean'] * 100.0,
+        s85['C-MIRT']['pv_cov_mean']['mean'] * 100.0,
+        e85['MML-PCA-LR']['pv_cov_mean']['mean'] * 100.0,
+        s85['C-MIRT-CondPV']['pv_cov_mean']['mean'] * 100.0,
+        e85['C-MIRT-StrictELBO-CondPV']['pv_cov_mean']['mean'] * 100.0,
+    ]
+
+    x = np.arange(len(labels))
+    w = 0.36
+    c50, c85 = '#2B6CB0', '#DD6B20'
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.2, 4.9))
+
+    b1 = ax1.bar(x - w / 2, bias_50, w, yerr=bias_50_sd, capsize=3, error_kw={'lw': 1.0, 'ecolor': '#333333'},
+                 color=c50, label=r'50% Sparsity ($d_{\mathrm{bg}}=50$)')
+    b2 = ax1.bar(x + w / 2, bias_85, w, yerr=bias_85_sd, capsize=3, error_kw={'lw': 1.0, 'ecolor': '#333333'},
+                 color=c85, label=r'85% Sparsity ($d_{\mathrm{bg}}=50$)')
+    ax1.set_title('(a) Subgroup Mean Bias Across Missingness Regimes', fontweight='bold', pad=10)
+    ax1.set_ylabel('Subgroup Mean Absolute Bias (Lower is Better)')
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(labels, fontsize=8.6)
+    ax1.set_ylim(0, 0.225)
+    ax1.grid(axis='y', linestyle='--', alpha=0.30)
+    for bar, sd in zip(b1, bias_50_sd):
+        v = bar.get_height()
+        ax1.text(bar.get_x() + bar.get_width() / 2, v + sd + 0.004, f'{v:.3f}', ha='center', va='bottom', fontsize=8.0)
+    for bar, sd in zip(b2, bias_85_sd):
+        v = bar.get_height()
+        ax1.text(bar.get_x() + bar.get_width() / 2, v + sd + 0.004, f'{v:.3f}', ha='center', va='bottom', fontsize=8.0)
+
+    b3 = ax2.bar(x - w / 2, cov_50, w, color=c50)
+    b4 = ax2.bar(x + w / 2, cov_85, w, color=c85)
+    hline = ax2.axhline(95.0, color='#1E7E4C', linestyle='--', linewidth=1.6, label='Nominal 95% Target')
+    ax2.set_title(r'(b) Subgroup Mean 95% CI Coverage (Rubin-$t_{\nu_M}$)', fontweight='bold', pad=10)
+    ax2.set_ylabel('Nominal 95% CI Coverage (%)')
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(labels, fontsize=8.6)
+    ax2.set_ylim(0, 114)
+    ax2.grid(axis='y', linestyle='--', alpha=0.30)
+    for bar in list(b3) + list(b4):
+        v = bar.get_height()
+        ax2.text(bar.get_x() + bar.get_width() / 2, v + 2.0, f'{v:.0f}%', ha='center', va='bottom', fontsize=8.2)
+
+    handles = [
+        Patch(facecolor=c50, label=r'50% Sparsity ($d_{\mathrm{bg}}=50$)'),
+        Patch(facecolor=c85, label=r'85% Sparsity ($d_{\mathrm{bg}}=50$)'),
+        hline,
+    ]
+    fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, 1.03), ncol=3, fontsize=9.2, frameon=False)
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    save_both(fig, 'fig2_pv_calibration')
+    plt.close(fig)
+    print('Saved Fig 2 (fig2_pv_calibration).')
+
+
+def regen_fig3_timss_scatters():
+    """Generate Figure 3 (fig3_pv_correlation_scatters): TIMSS 2023 inferred ability vs. BSMMAT."""
+    fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.1))
+    countries = [
+        ('Singapore', 'timss_sgp_context.npz', '#3B6E9C', axes[0]),
+        ('United States', 'timss_usa_context.npz', '#2E7D6F', axes[1]),
+        ('Chile', 'timss_chl_context.npz', '#C46233', axes[2]),
+    ]
+    scatter_rs = {}
+    for idx_c, (c_title, fname, color, ax) in enumerate(countries):
         d = np.load(os.path.join(DATA_DIR, fname))
         Y, M, X, bsmmat = d['Y'], d['Mask'], d['X'], d['bsmmat']
         Xn = StandardScaler().fit_transform(impute_train_median(X))
-        m = fit_or_load_cmirt(Y, M, Xn, os.path.join(MODELS_DIR, f'{fname.replace(".npz", "")}_C-MIRT.pt'))
+        wpath = os.path.join(MODELS_DIR, f'{fname.replace(".npz", "")}_C-MIRT.pt')
+        m = fit_or_load_cmirt(Y, M, Xn, wpath)
         with torch.no_grad():
-            _, pmu, _, _, _, _ = m(torch.as_tensor(Y, dtype=torch.float32), torch.as_tensor(M, dtype=torch.float32), torch.as_tensor(Xn, dtype=torch.float32))
+            _, pmu, _, _, _, _ = m(
+                torch.as_tensor(Y, dtype=torch.float32),
+                torch.as_tensor(M, dtype=torch.float32),
+                torch.as_tensor(Xn, dtype=torch.float32),
+            )
             pmu_np = pmu.numpy()
-        corrs = [pearsonr(pmu_np[:, idx], bsmmat)[0] for idx in range(4)]
+        corrs = [pearsonr(pmu_np[:, k], bsmmat)[0] for k in range(4)]
         best_d = int(np.argmax(np.abs(corrs)))
         r_val = corrs[best_d]
         th_d = pmu_np[:, best_d]
         if r_val < 0:
             th_d = -th_d
             r_val = -r_val
+        scatter_rs[c_title] = round(float(r_val), 4)
         s_idx = np.random.RandomState(42).choice(len(bsmmat), size=min(1000, len(bsmmat)), replace=False)
-        ax.scatter(th_d[s_idx], bsmmat[s_idx], color=color, alpha=0.30, s=11, edgecolors='none')
-        sns.regplot(x=th_d[s_idx], y=bsmmat[s_idx], ax=ax, scatter=False, color='#1A1A1A', line_kws={'linewidth': 1.6})
-        ax.set_title(f'{p_lbl}  {c_title}', loc='left', fontweight='bold', fontsize=10.5, pad=6)
-        ax.text(0.05, 0.92, rf'$r_\theta = {r_val:.4f}$', transform=ax.transAxes, fontsize=9, fontweight='bold', color='#1A1A1A')
-        ax.set_xlabel(r'Inferred latent ability ($\hat{\theta}$)')
-        ax.set_ylabel('Official plausible value (BSMMAT)' if p_lbl == 'a' else '')
-        ax.grid(True, linestyle='--', alpha=0.35)
+        ax.scatter(th_d[s_idx], bsmmat[s_idx], color=color, alpha=0.35, s=12, edgecolors='none')
+        sns.regplot(x=th_d[s_idx], y=bsmmat[s_idx], ax=ax, scatter=False, color='#1A1A1A', line_kws={'linewidth': 1.7})
+        ax.set_title(rf'{c_title} ($r = {r_val:.4f}$)', fontweight='bold', fontsize=10.5, pad=7)
+        ax.set_xlabel(r'Inferred Ability ($\hat{\theta}_{d^*}$, top-aligned dim)')
+        ax.set_ylabel('Official TIMSS 2023 BSMMAT' if idx_c == 0 else '')
+        ax.grid(False)
     plt.tight_layout()
-    save_both(fig, 'fig2_pv_correlation_scatters')
+    save_both(fig, 'fig3_pv_correlation_scatters')
     plt.close(fig)
-    print('Saved Fig 2.')
+    print(f'Saved Fig 3 (fig3_pv_correlation_scatters): {scatter_rs}')
 
-    # Fig 4: Dense vs Sparse DIF heatmap on TIMSS SGP
-    d_t = np.load(os.path.join(DATA_DIR, 'timss_sgp_context.npz'))
-    Xt = StandardScaler().fit_transform(impute_train_median(d_t['X']))
-    Yt = torch.as_tensor(d_t['Y'], dtype=torch.float32)
-    Mt = torch.as_tensor(d_t['Mask'], dtype=torch.float32)
-    Xt_t = torch.as_tensor(Xt, dtype=torch.float32)
 
-    torch.manual_seed(400)
-    m_dense = ContextMIRT_SparseDIF(Yt.shape[1], 4, Xt.shape[1], correlated=True)
-    opt_d = torch.optim.AdamW(m_dense.parameters(), lr=0.005, weight_decay=1e-4)
-    m_dense.train()
-    for _ in range(60):
-        opt_d.zero_grad()
-        l, _, _ = m_dense.compute_loss(Yt, Mt, Xt_t, kl_weight=0.01, l1_dif_weight=0.0)
-        l.backward()
-        opt_d.step()
-    m_sparse = fit_or_load_cmirt(d_t['Y'], d_t['Mask'], Xt, os.path.join(MODELS_DIR, 'timss_sgp_context_C-MIRT.pt'))
+def _shorten_label(lbl, max_len=28):
+    s = str(lbl).strip()
+    if len(s) <= max_len:
+        return s
+    return s[:max_len - 1].rstrip() + '…'
 
-    sg = m_sparse.gamma.detach().cpu().numpy()
-    dg = m_dense.gamma.detach().cpu().numpy()
-    top_i = np.argsort(np.abs(sg).max(axis=1))[::-1][:10]
-    ctrl_i = np.argsort(np.abs(sg).max(axis=1))[:10]
+
+def regen_fig4_feature_attributions():
+    """Generate Figure 4 (fig4_feature_attributions): 100% authentic TIMSS & PISA attributions."""
+    ext = json.load(open(os.path.join(RESULTS_DIR, 'external_benchmarks.json')))
+    timss_top10 = ext['timss_sgp_top10']
+    pisa_top10 = ext['pisa_sgp_qqq_top10']
+
+    t_labels = [f"{x['feature']}: {_shorten_label(x['label'], 24)}" for x in timss_top10]
+    t_vals = [float(x['weight_pct']) for x in timss_top10]
+    t_cols = ['#2B6CB0' if x['feature'].startswith('SE') else '#D97706' for x in timss_top10]
+
+    p_labels = [PISA_LABEL_MAP.get(x['feature'], x['feature']) for x in pisa_top10]
+    p_vals = [float(x['weight_pct']) for x in pisa_top10]
+    p_cols = ['#0F766E' if 'logRT' in x['feature'] else '#2B6CB0' for x in pisa_top10]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.6, 5.0))
+
+    bars1 = ax1.barh(t_labels, t_vals, color=t_cols, height=0.62)
+    ax1.set_title('(a) TIMSS 2023 Singapore (97 Scored Science + 2 Demog.)', fontweight='bold', pad=10)
+    ax1.set_xlabel('Relative Gradient Attribution (%)')
+    ax1.set_xlim(0, max(t_vals) * 1.24)
+    ax1.invert_yaxis()
+    ax1.grid(axis='x', linestyle='--', alpha=0.25)
+    for b in bars1:
+        w = b.get_width()
+        ax1.text(w + 0.08, b.get_y() + b.get_height() / 2, f'{w:.2f}%', va='center', ha='left', fontsize=8.4)
+    ax1.legend(handles=[
+        Patch(facecolor='#2B6CB0', label='Scored science item'),
+        Patch(facecolor='#D97706', label='Demographic indicator'),
+    ], loc='lower right', fontsize=8.3, frameon=False)
+
+    bars2 = ax2.barh(p_labels, p_vals, color=p_cols, height=0.62)
+    ax2.set_title(r'(b) PISA 2022 Singapore (QQQ+Agg-RT, $d_{\mathrm{bg}}=52$)', fontweight='bold', pad=10)
+    ax2.set_xlabel('Relative Gradient Attribution (%)')
+    ax2.set_xlim(0, max(p_vals) * 1.24)
+    ax2.invert_yaxis()
+    ax2.grid(axis='x', linestyle='--', alpha=0.25)
+    for b in bars2:
+        w = b.get_width()
+        ax2.text(w + 0.18, b.get_y() + b.get_height() / 2, f'{w:.2f}%', va='center', ha='left', fontsize=8.4)
+    ax2.legend(handles=[
+        Patch(facecolor='#0F766E', label='Process pacing index'),
+        Patch(facecolor='#2B6CB0', label='Student questionnaire index'),
+    ], loc='lower right', fontsize=8.3, frameon=False)
+
+    plt.tight_layout(w_pad=3.2)
+    save_both(fig, 'fig4_feature_attributions')
+    plt.close(fig)
+    print('Saved Fig 4 (fig4_feature_attributions) with 100% authentic IEA & OECD IDs.')
+
+
+def regen_fig5_dif_heatmap():
+    """Generate Figure 5 (fig5_dif_moderation): TIMSS SGP Unreg vs. AdapProx L1 with official IEA IDs on both axes."""
+    npz_path = os.path.join(RESULTS_DIR, 'timss_sgp_dif_comparison.npz')
+    d = np.load(npz_path, allow_pickle=True)
+    g_unreg = d['gamma_unreg']
+    g_adap = d['gamma_adap']
+    item_ids = list(d['item_ids'])
+    bg_names = list(d['bg_names'])
+
+    # Select top 8 flagged DIF items and 4 invariant control items from Adaptive Proximal L1
+    row_max = np.abs(g_adap).max(axis=1)
+    top_i = np.argsort(row_max)[::-1][:8]
+    ctrl_i = np.argsort(row_max)[:4]
     sel_i = np.concatenate([top_i, ctrl_i])
-    sel_f = [0, 1, 2, 3, 4, 5, 6, 7]
-    flabels = [TIMSS_BG_COLS[i] for i in sel_f]
-    ilabels = [f'Item {i} (DIF)' for i in top_i] + [f'Item {i} (ctrl)' for i in ctrl_i]
 
-    fig, axes = plt.subplots(1, 2, figsize=(10.6, 4.7))
-    for a in axes:
-        a.spines['top'].set_visible(True)
-        a.spines['right'].set_visible(True)
-    cbar_ax = fig.add_axes([0.92, 0.19, 0.016, 0.69])
-    sns.heatmap(dg[sel_i][:, sel_f], cmap='RdBu_r', center=0, vmin=-0.8, vmax=0.8, ax=axes[0],
-                cbar=False, xticklabels=flabels, yticklabels=ilabels)
-    axes[0].set_title('a  Unregularized MIRT (dense DIF)', loc='left', fontweight='bold', fontsize=10.2, pad=7)
-    axes[0].tick_params(axis='x', rotation=45)
-    sns.heatmap(sg[sel_i][:, sel_f], cmap='RdBu_r', center=0, vmin=-0.8, vmax=0.8, ax=axes[1],
-                cbar_ax=cbar_ax, cbar_kws={'label': r'DIF parameter ($\gamma_{jk}$)'},
-                xticklabels=flabels, yticklabels=False)
-    axes[1].set_title('b  C-MIRT ($L_1$-regularized sparse DIF)', loc='left', fontweight='bold', fontsize=10.2, pad=7)
-    axes[1].tick_params(axis='x', rotation=45)
-    fig.subplots_adjust(left=0.14, right=0.90, wspace=0.12, bottom=0.19, top=0.88)
-    save_both(fig, 'fig4_dif_moderation')
+    # Select top 10 covariates with largest max absolute DIF shift on the selected items
+    col_score = np.abs(g_adap[top_i]).max(axis=0)
+    sel_f = np.argsort(col_score)[::-1][:10]
+
+    ilabels = [f'{item_ids[i]} (DIF)' for i in top_i] + [f'{item_ids[i]} (Ctrl)' for i in ctrl_i]
+    flabels = [str(bg_names[j]) for j in sel_f]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.6, 5.1))
+    cbar_ax = fig.add_axes([0.92, 0.16, 0.015, 0.72])
+    vmax = 0.30
+
+    sns.heatmap(
+        g_unreg[sel_i][:, sel_f], cmap='RdBu_r', center=0.0, vmin=-vmax, vmax=vmax,
+        linewidths=0.4, linecolor='#FFFFFF', cbar=False,
+        xticklabels=flabels, yticklabels=ilabels, ax=ax1,
+    )
+    ax1.axhline(8, color='#111111', linestyle='--', linewidth=1.4)
+    ax1.set_title(r'(a) Unregularized DIF Matrix ($\lambda_{\mathrm{dif}}=0$)', fontweight='bold', pad=8)
+    ax1.tick_params(axis='x', rotation=45)
+    ax1.tick_params(axis='y', rotation=0)
+
+    sns.heatmap(
+        g_adap[sel_i][:, sel_f], cmap='RdBu_r', center=0.0, vmin=-vmax, vmax=vmax,
+        linewidths=0.4, linecolor='#FFFFFF', cbar=True, cbar_ax=cbar_ax,
+        cbar_kws={'label': r'Moderation Shift $\hat{\gamma}_{j,k}$ (logits)'},
+        xticklabels=flabels, yticklabels=False, ax=ax2,
+    )
+    ax2.axhline(8, color='#111111', linestyle='--', linewidth=1.4)
+    ax2.set_title(r'(b) Adaptive Proximal $L_1$ DIF Matrix (C-MIRT)', fontweight='bold', pad=8)
+    ax2.tick_params(axis='x', rotation=45)
+
+    fig.subplots_adjust(left=0.14, right=0.90, wspace=0.08, bottom=0.18, top=0.90)
+    save_both(fig, 'fig5_dif_moderation')
     plt.close(fig)
-    print('Saved Fig 4.')
+    print(f'Saved Fig 5 (fig5_dif_moderation) with official IEA columns: {flabels}')
 
-    # Fig 5: Moderated ICC for IEA Restricted-Use item ME72045
-    info_path = os.path.join(DATASETS_DIR, 'T23_ItemInformation_G8.xlsx')
-    item_idx = 55
-    if os.path.exists(info_path):
-        info_df = pd.read_excel(info_path)
-        math_ids = sorted(info_df[info_df['Block'].str.contains('B_M', na=False)]['Item ID'].unique().tolist())
-        if 'ME72045' in math_ids:
-            item_idx = math_ids.index('ME72045')
-    sex_idx = TIMSS_BG_COLS.index('ITSEX')
-    b_t = m_sparse.b.detach().numpy()[item_idx]
-    a_t = float(m_sparse.a.detach().numpy()[item_idx].mean())
-    g_t = float(m_sparse.gamma.detach().numpy()[item_idx, sex_idx])  # ITSEX: Girl ~ -1.0, Boy ~ +1.0
-    th_vals = np.linspace(-3.5, 3.5, 200)
-    p_base = 1.0 / (1.0 + np.exp(-(a_t * th_vals - b_t)))
-    p_girls = 1.0 / (1.0 + np.exp(-(a_t * th_vals - b_t + g_t * (-1.0))))
-    p_boys = 1.0 / (1.0 + np.exp(-(a_t * th_vals - b_t + g_t * (+1.0))))
 
-    fig, ax = plt.subplots(figsize=(6.4, 4.1))
-    ax.plot(th_vals, p_girls, color='#A63A3A', lw=1.8, label=rf'Girls ($x_{{\mathrm{{sex}}}}=-1.0,\, \Delta b={-g_t * (-1.0):+.2f}$)')
-    ax.plot(th_vals, p_base, color='#222222', lw=1.5, linestyle='--', label=r'Unmoderated baseline ($\gamma=0$)')
-    ax.plot(th_vals, p_boys, color='#2B4C7E', lw=1.8, label=rf'Boys ($x_{{\mathrm{{sex}}}}=+1.0,\, \Delta b={-g_t * (+1.0):+.2f}$)')
-    ax.set_xlabel(r'Latent mathematics ability ($\theta$)')
-    ax.set_ylabel(r'Probability of correct response $P(Y=1 \mid \theta, \mathbf{X})$')
-    ax.grid(True, linestyle='--', alpha=0.35)
-    ax.legend(loc='lower right', frameon=False)
+def regen_fig6_moderated_icc():
+    """Generate Figure 6 (fig6_moderated_icc): ME72045 MICC via exact Reckase MDISC with non-overlapping callout."""
+    cs = json.load(open(os.path.join(RESULTS_DIR, 'case_study_results.json')))
+    t = cs['item_diagnostics']['target_item']
+    a_vec = np.array(t['discrimination_a'], dtype=np.float64)
+    mdisc = float(np.linalg.norm(a_vec))
+    u_vec = a_vec / mdisc
+    b_j = float(t['difficulty_b'])
+    gamma_sex = float(t['top_moderating_gamma'])
+
+    delta_theta = 2.0 * abs(gamma_sex) / mdisc
+    th_mid_boys = (b_j - gamma_sex) / mdisc
+    th_mid_girls = (b_j + gamma_sex) / mdisc
+
+    th_vals = np.linspace(-3.0, 3.0, 300)
+    p_boys = 1.0 / (1.0 + np.exp(-(mdisc * th_vals - b_j + gamma_sex * 1.0)))
+    p_base = 1.0 / (1.0 + np.exp(-(mdisc * th_vals - b_j)))
+    p_girls = 1.0 / (1.0 + np.exp(-(mdisc * th_vals - b_j + gamma_sex * (-1.0))))
+
+    b_eff_boys = b_j - gamma_sex
+    b_eff_girls = b_j + gamma_sex
+
+    fig, ax = plt.subplots(figsize=(7.6, 4.9))
+    ax.plot(th_vals, p_boys, color='#1D5B9B', lw=2.3,
+            label=rf'Boys ($x_{{\mathrm{{sex}}}}=+1$; $b_{{\mathrm{{eff}}}}={b_eff_boys:+.3f}$)')
+    ax.plot(th_vals, p_base, color='#64748B', lw=1.6, linestyle='--',
+            label=rf'Baseline ($x_{{\mathrm{{sex}}}}=0$; $b_j={b_j:+.3f}$)')
+    ax.plot(th_vals, p_girls, color='#C0392B', lw=2.3,
+            label=rf'Girls ($x_{{\mathrm{{sex}}}}=-1$; $b_{{\mathrm{{eff}}}}={b_eff_girls:+.3f}$)')
+    ax.axhline(0.5, color='#94A3B8', linestyle=':', lw=1.2)
+
+    # Double-headed arrow at P=0.5 between Boys and Girls thresholds
+    ax.annotate(
+        '', xy=(th_mid_girls, 0.5), xytext=(th_mid_boys, 0.5),
+        arrowprops=dict(arrowstyle='<->', color='#1A1A1A', lw=1.5),
+    )
+    # Clean non-overlapping callout placed in open white space to the right of the curves
+    ax.annotate(
+        rf'$\Delta\theta_{{0.5}} = {delta_theta:.2f}$',
+        xy=((th_mid_boys + th_mid_girls) / 2.0, 0.50),
+        xytext=(0.72, 0.41),
+        fontsize=9.6, fontweight='bold', color='#1A1A1A',
+        bbox=dict(boxstyle='round,pad=0.28', facecolor='#FFFFFF', edgecolor='#94A3B8', lw=0.9),
+        arrowprops=dict(arrowstyle='->', color='#475569', lw=1.1, connectionstyle='arc3,rad=-0.15'),
+    )
+
+    info_txt = (
+        f"ME72045 (Number: Paint Ratio)\n"
+        rf"$\mathrm{{MDISC}} = \|\mathbf{{a}}_j\|_2 = {mdisc:.3f}$" + "\n"
+        rf"$\mathbf{{u}}_j = [{u_vec[0]:.2f}, {u_vec[1]:.2f}, {u_vec[2]:.2f}, {u_vec[3]:.2f}]$" + "\n"
+        rf"$\gamma_{{\mathrm{{ITSEX}}}} = {gamma_sex:+.4f}$"
+    )
+    ax.text(
+        0.03, 0.96, info_txt, transform=ax.transAxes, va='top', ha='left', fontsize=8.8,
+        bbox=dict(boxstyle='round,pad=0.38', facecolor='#F8FAFC', edgecolor='#CBD5E1', lw=0.9),
+    )
+
+    ax.set_title('Moderated Item Characteristic Curves (Projected via Reckase MDISC)', fontweight='bold', pad=10)
+    ax.set_xlabel(r'Composite Latent Ability along $\mathbf{u}_j = \mathbf{a}_j / \|\mathbf{a}_j\|_2$ ($\theta_{\mathrm{comp}}$)')
+    ax.set_ylabel(r'Probability of Correct Response $P(Y_{ij}=1 \mid \theta_{\mathrm{comp}}, x_{\mathrm{sex}})$')
+    ax.set_xlim(-3.0, 3.0)
+    ax.set_ylim(-0.02, 1.04)
+    ax.legend(loc='lower right', frameon=True, facecolor='#FFFFFF', edgecolor='#CBD5E1', framealpha=0.95)
     plt.tight_layout()
-    save_both(fig, 'fig5_moderated_icc')
+    save_both(fig, 'fig6_moderated_icc')
     plt.close(fig)
-    print('Saved Fig 5 (ME72045).')
+    print(f'Saved Fig 6 (fig6_moderated_icc): MDISC={mdisc:.3f}, u={np.round(u_vec, 3).tolist()}, delta_theta={delta_theta:.2f}')
 
 
 if __name__ == '__main__':
-    regen_fig1()
-    regen_fig3()
-    regen_fig6()
-    regen_fig2_fig4_fig5()
-    inspect_timss_sgp_shrinkage_and_case()
+    regen_fig1_architecture()
+    regen_fig2_pv_calibration()
+    regen_fig3_timss_scatters()
+    regen_fig4_feature_attributions()
+    regen_fig5_dif_heatmap()
+    regen_fig6_moderated_icc()

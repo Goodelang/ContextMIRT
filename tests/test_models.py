@@ -15,6 +15,8 @@ from model_context_mirt import (
     eval_two_stage_pca_lr,
     compute_feature_attributions,
     impute_train_median,
+    fit_classical_mml_pca_lr,
+    fit_classical_mml_fista_dif,
 )
 from data_sim_context import (
     generate_context_mirt_data,
@@ -296,6 +298,38 @@ class TestModels(unittest.TestCase):
             probs = torch.sigmoid(torch.matmul(theta_t, model.a.T) - model.b + torch.matmul(X, model.gamma.T))
             grad = torch.matmul((Y - probs) * M, model.a) - torch.einsum("nij,nj->ni", P_0, theta_t - prior_mu)
             self.assertLess(float(torch.linalg.norm(grad, dim=-1).max().item()), 1e-3)
+
+    def test_strict_elbo_iwae_and_classical_baselines(self):
+        torch.manual_seed(11)
+        np.random.seed(11)
+        data = generate_context_mirt_data(n_users=120, n_items=18, n_dims=2, n_bg_features=4, sparse_rate=0.4, seed=11)
+        Y = torch.as_tensor(data["responses"], dtype=torch.float32)
+        M = torch.as_tensor(data["obs_mask"], dtype=torch.float32)
+        X = torch.as_tensor(data["X"], dtype=torch.float32)
+
+        cmirt = ContextMIRT_SparseDIF(18, 2, 4, correlated=True)
+        loss_strict, bce_s, kl_s = cmirt.compute_loss(Y, M, X, kl_weight=1.0, elbo_mode="strict")
+        loss_mean, bce_m, _ = cmirt.compute_loss(Y, M, X, kl_weight=0.01, elbo_mode="mean")
+        self.assertTrue(torch.isfinite(loss_strict))
+        self.assertGreater(bce_s.item(), bce_m.item() * 2.0)
+
+        std = StandardMIRT(18, 2, correlated=True)
+        iwae_loss = std.compute_iwae_loss(Y, M, n_samples=5)
+        self.assertTrue(torch.isfinite(iwae_loss))
+        self.assertGreater(iwae_loss.item(), 0.0)
+
+        mml_res = fit_classical_mml_pca_lr(Y[:90], M[:90], X[:90], Y[90:], M[90:], X[90:], n_dims=2, n_draws=5, n_mc=128, seed=11)
+        self.assertEqual(mml_res["pv_te"].shape, (5, 30, 2))
+        self.assertTrue(np.isfinite(mml_res["pv_te"]).all())
+
+        fista_res = fit_classical_mml_fista_dif(
+            Y[:90], M[:90], X[:90], n_dims=2, l1_lambda=0.05, n_fista_iters=20, n_mc=128,
+            Y_te=Y[90:], M_te=M[90:], seed=11,
+        )
+        self.assertEqual(fista_res["gamma"].shape, (18, 4))
+        self.assertEqual(fista_res["theta_eap_te"].shape, (30, 2))
+        self.assertTrue(np.isfinite(fista_res["gamma"]).all())
+        self.assertTrue(np.isfinite(fista_res["theta_eap_te"]).all())
 
 if __name__ == '__main__':
     unittest.main()

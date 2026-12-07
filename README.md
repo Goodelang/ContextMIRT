@@ -2,7 +2,7 @@
 
 Official implementation for the manuscript:
 **"ContextMIRT: Context-Augmented Multidimensional Item Response Theory with Neural Latent Regression and Sparse Moderation"**  
-Authors: Yong Zhang, Hong Qin, and Bo Li*.
+Authors: Yong Zhang*, Bo Li, and Hong Qin.
 
 ## Repository Structure
 
@@ -11,23 +11,24 @@ Authors: Yong Zhang, Hong Qin, and Bo Li*.
 ├── config.json                               # Hyperparameters, seeds, and design settings
 ├── model_context_mirt.py                     # Correlated MIRT models, Cholesky KL, q_mask, amortized & conditional-Laplace PV sampling
 ├── data_sim_context.py                       # Monte Carlo generators (correlated traits, d_bg=50/200, endogenous RT)
-├── preprocess_timss.py                       # TIMSS 2023 Grade 8 cognitive + 99-covariate preprocessing
+├── preprocess_timss.py                       # TIMSS 2023 Grade 8 cognitive + 97 scored science & 2 demographic covariates
 ├── preprocess_pisa_timing.py                 # PISA 2022 CM*TT item-level and summary timing preprocessing
 ├── preprocess_pisa_qqq.py                    # Merge PISA 2022 CY08MSP_STU_QQQ.SAV (50 covariates) by CNTSTUID
 ├── experiments/
 │   ├── run_simulations.py                    # 20-seed simulations (Uniform & Adaptive Proximal L1, amortized & Laplace PVs, Tables 2-4, S4)
-│   ├── run_empirical_benchmarks.py           # 5-seed TIMSS & PISA benchmarks (incl. C-MIRT-PriorOnly on STU-QQQ, Tables 5-7)
-│   ├── run_confirmatory_and_ablation.py      # Confirmatory 4-domain TIMSS Q-matrix & 20-seed ablation (Tables S3, S5)
+│   ├── run_external_benchmarks.py            # 20-seed external benchmarks (512-node Sobol QMC MML-PCA-LR, I-WAVE, MML+FISTA-Lasso, matched-lambda L1, confirmatory profiles)
+│   ├── run_empirical_benchmarks.py           # 5-seed TIMSS & PISA benchmarks (incl. unified 60/40 C-MIRT-PriorOnly, Tables 5-7)
+│   ├── run_confirmatory_and_ablation.py      # Confirmatory 4-domain TIMSS Q-matrix & 20-seed ablation (Tables 8, S3)
 │   ├── run_case_study.py                     # Section 6 item (ME72045) and examinee diagnostic script
-│   ├── plot_manuscript_figures.py            # Main manuscript figures (Figs. 1-6)
+│   ├── plot_manuscript_figures.py            # All six main manuscript figures (Figs. 1-6) directly from persisted results
 │   ├── run_convergence_analysis.py           # Correlated ELBO/beta-VAE convergence diagnostics (Fig. S1)
 │   ├── run_q3_diagnostics.py                 # Correlated Yen's Q3 local-independence diagnostics (Fig. S2)
 │   ├── run_beta_sensitivity.py               # Correlated prior KL weight sensitivity analysis (Table S1, Fig. S3)
 │   └── run_alternative_dgp.py                # Correlated alternative non-linear DGP evaluation (Table S2)
 └── tests/
-    ├── test_models.py                        # Unit tests (19 tests: Cholesky KL, q_mask, PCA-LR, AdapProx L1, amortized & Laplace PVs)
-    ├── test_dif.py
-    └── test_procrustes.py
+    ├── test_models.py                        # 18 unit tests (Cholesky KL, q_mask, PCA-LR, AdapProx L1, Laplace PVs, Strict ELBO, I-WAVE, QMC-MML, FISTA)
+    ├── test_dif.py                           # 1 unit test (DIF thresholding)
+    └── test_procrustes.py                    # 1 unit test (Orthogonal Procrustes alignment; 20 tests total)
 ```
 
 ## Installation
@@ -55,9 +56,10 @@ Run all commands from the repository root.
 PYTHONPATH=. python -m unittest discover -s tests -v
 ```
 
-2. **Run 20-seed correlated-MIRT simulations (Tables 2-4, Appendix Table S4)**
+2. **Run 20-seed correlated-MIRT simulations and external benchmarks (Tables 2-4, Appendix Table S4)**
 ```bash
 PYTHONPATH=. python experiments/run_simulations.py
+DATASETS_DIR=/path/to/raw/datasets PYTHONPATH=. python experiments/run_external_benchmarks.py
 ```
 
 3. **Preprocess empirical datasets and run empirical benchmarks (Tables 5-7)**
@@ -69,15 +71,15 @@ python preprocess_pisa_qqq.py
 PYTHONPATH=. python experiments/run_empirical_benchmarks.py
 ```
 
-4. **Run confirmatory Q-matrix verification & 20-seed ablation (Tables S3, S5)**
+4. **Run confirmatory Q-matrix verification & 20-seed ablation (Tables 8, S3)**
 ```bash
-PYTHONPATH=. python experiments/run_confirmatory_and_ablation.py
+DATASETS_DIR=/path/to/raw/datasets PYTHONPATH=. python experiments/run_confirmatory_and_ablation.py
 ```
 
-5. **Run diagnostic case study and generate manuscript figures (Section 6, Figs. 1-6)**
+5. **Run diagnostic case study and generate all six main manuscript figures (Section 6, Figs. 1-6)**
 ```bash
-PYTHONPATH=. python experiments/run_case_study.py
-PYTHONPATH=. python experiments/plot_manuscript_figures.py
+DATASETS_DIR=/path/to/raw/datasets PYTHONPATH=. python experiments/run_case_study.py
+DATASETS_DIR=/path/to/raw/datasets PYTHONPATH=. python experiments/plot_manuscript_figures.py
 ```
 
 6. **Run supplementary sensitivity and local-dependence checks (Tables S1-S2, Figs. S1-S3)**

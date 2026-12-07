@@ -45,7 +45,7 @@ def summarize_q3(q3_mat):
 def run_q3_evaluation(seeds=[42, 100, 200, 300, 400], epochs=60):
     models = ["STD-MIRT", "LLR-MIRT", "C-MIRT"]
     model_summaries = {m: [] for m in models}
-    representative_q3_mats = {}
+    pooled_abs_q3 = {m: [] for m in models}
     
     for s in seeds:
         data = generate_context_mirt_data(n_users=2500, n_items=60, n_dims=3, n_bg_features=6, sparse_rate=0.5, theta_corr=0.50, seed=s)
@@ -92,9 +92,8 @@ def run_q3_evaluation(seeds=[42, 100, 200, 300, 400], epochs=60):
             q3_mat = compute_q3_matrix(responses, obs_mask, probs)
             summary = summarize_q3(q3_mat)
             model_summaries[m_name].append(summary)
-            
-            if s == seeds[0]:
-                representative_q3_mats[m_name] = q3_mat
+            iu = np.triu_indices(q3_mat.shape[0], k=1)
+            pooled_abs_q3[m_name].append(np.abs(q3_mat[iu]))
                 
     agg = {}
     for m_name in models:
@@ -104,41 +103,65 @@ def run_q3_evaluation(seeds=[42, 100, 200, 300, 400], epochs=60):
             "max_abs_q3": {"mean": float(np.mean([x["max_abs_q3"] for x in res])), "sd": float(np.std([x["max_abs_q3"] for x in res]))},
             "prop_violating_02": {"mean": float(np.mean([x["prop_violating_02"] for x in res])), "sd": float(np.std([x["prop_violating_02"] for x in res]))}
         }
+        pooled_abs_q3[m_name] = np.concatenate(pooled_abs_q3[m_name])
         print(f"[{m_name:10s}] | Mean |Q3|: {agg[m_name]['mean_abs_q3']['mean']:.4f}({agg[m_name]['mean_abs_q3']['sd']:.4f}) | Max |Q3|: {agg[m_name]['max_abs_q3']['mean']:.4f} | % > 0.20: {agg[m_name]['prop_violating_02']['mean']:.2%}")
         
-    return agg, representative_q3_mats
+    return agg, pooled_abs_q3
 
-def plot_q3_heatmaps(q3_mats, out_fig_path):
+def plot_q3_diagnostics(agg_results, pooled_abs_q3, out_fig_path):
     plt.style.use('seaborn-v0_8-paper')
     plt.rcParams.update({
         'font.family': 'sans-serif',
         'font.sans-serif': ['DejaVu Sans', 'Helvetica', 'Arial'],
         'mathtext.fontset': 'dejavusans',
         'font.size': 9.5,
+        'axes.spines.top': False,
+        'axes.spines.right': False,
+        'axes.linewidth': 0.8,
         'pdf.fonttype': 42,
         'ps.fonttype': 42,
     })
-    fig, axes = plt.subplots(1, 3, figsize=(13.2, 4.1), dpi=300)
-    titles = ["a  STD-MIRT (unconditional)", "b  LLR-MIRT (linear regression)", "c  C-MIRT (neural prior + DIF)"]
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.2), gridspec_kw={'width_ratios': [1.65, 1.0]}, dpi=300)
 
-    for idx, (m_name, ax) in enumerate(zip(["STD-MIRT", "LLR-MIRT", "C-MIRT"], axes)):
-        mat = q3_mats[m_name]
-        im = ax.imshow(mat, cmap="RdBu_r", vmin=-0.15, vmax=0.15)
-        ax.set_title(titles[idx], loc="left", fontsize=10.2, fontweight='bold', pad=7)
-        ax.set_xlabel("Item index", fontsize=9.8)
-        ax.set_ylabel("Item index" if idx == 0 else "", fontsize=9.8)
+    models = ["STD-MIRT", "LLR-MIRT", "C-MIRT"]
+    colors = {"STD-MIRT": "#758296", "LLR-MIRT": "#D97706", "C-MIRT": "#1B5B97"}
+    styles = {"STD-MIRT": "--", "LLR-MIRT": "-.", "C-MIRT": "-"}
 
-    cbar = fig.colorbar(im, ax=axes.ravel().tolist(), fraction=0.018, pad=0.025)
-    cbar.set_label(r"Yen's $Q_3$ residual correlation", fontsize=9.8)
+    for m_name in models:
+        vals = np.sort(pooled_abs_q3[m_name])
+        ecdf = np.arange(1, len(vals) + 1) / len(vals)
+        mean_val = agg_results[m_name]["mean_abs_q3"]["mean"]
+        ax1.plot(vals, ecdf, label=f"{m_name} (mean $|Q_3|$ = {mean_val:.4f})",
+                 color=colors[m_name], linestyle=styles[m_name], linewidth=2.0)
 
+    ax1.axvline(0.20, color="#C53030", linestyle=":", linewidth=1.3, label=r"Yen's $|Q_3| = 0.20$ threshold")
+    ax1.set_xlim(0.0, 0.28)
+    ax1.set_ylim(0.0, 1.03)
+    ax1.set_xlabel(r"Absolute Residual Pair Correlation $|Q_3|$ (5-Seed Pooled)", fontsize=9.8)
+    ax1.set_ylabel("Empirical Cumulative Distribution (ECDF)", fontsize=9.8)
+    ax1.set_title(r"(a) ECDF of Item-Pair Local Dependence $|Q_3|$", fontsize=10.5, fontweight='bold', pad=8)
+    ax1.legend(loc="lower right", frameon=True, facecolor="white", framealpha=0.92, fontsize=8.5)
+
+    rates_pct = [agg_results[m]["prop_violating_02"]["mean"] * 100.0 for m in models]
+    bars = ax2.bar(models, rates_pct, color=[colors[m] for m in models], width=0.52)
+    for bar, val in zip(bars, rates_pct):
+        ax2.text(bar.get_x() + bar.get_width() / 2.0, val + 0.018, f"{val:.2f}%",
+                 ha="center", va="bottom", fontsize=9.2, fontweight='bold')
+    ax2.set_ylim(0.0, max(rates_pct) * 1.45)
+    ax2.set_ylabel(r"Severe Local Dependence ($|Q_3| > 0.20$, %)", fontsize=9.8)
+    ax2.set_title("(b) Tail Exceedance Rate (5-Seed)", fontsize=10.5, fontweight='bold', pad=8)
+
+    plt.tight_layout()
     os.makedirs(os.path.dirname(out_fig_path), exist_ok=True)
     plt.savefig(out_fig_path, dpi=300, bbox_inches='tight')
+    pdf_path = os.path.splitext(out_fig_path)[0] + '.pdf'
+    plt.savefig(pdf_path, bbox_inches='tight')
     plt.close()
-    print(f"Saved Q3 heatmaps to: {out_fig_path}")
+    print(f"Saved Q3 ECDF + exceedance figure to: {out_fig_path} and {pdf_path}")
 
 def main():
     print("Running Yen's Q3 Local Independence Diagnostics across 5 seeds...")
-    agg_results, rep_mats = run_q3_evaluation()
+    agg_results, pooled_abs_q3 = run_q3_evaluation()
 
     root_dir = os.environ.get("CONTEXTMIRT_ROOT", os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
     results_dir = os.path.abspath(os.path.join(root_dir, "results"))
@@ -146,7 +169,7 @@ def main():
     out_fig = os.path.join(results_dir, "figures", "fig_s2_q3_residuals.png")
     out_json = os.path.join(results_dir, "q3_diagnostic_results.json")
     
-    plot_q3_heatmaps(rep_mats, out_fig)
+    plot_q3_diagnostics(agg_results, pooled_abs_q3, out_fig)
     
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(agg_results, f, indent=4)

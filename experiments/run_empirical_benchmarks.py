@@ -296,7 +296,7 @@ def main():
     ]
 
     all_phases = {
-        "timss": [(timss_cohorts, ["STD-MIRT", "PCA-LR", "LLR-MIRT", "C-MIRT"])],
+        "timss": [(timss_cohorts, ["STD-MIRT", "PCA-LR", "LLR-MIRT", "C-MIRT-PriorOnly", "C-MIRT"])],
         "pisa_timing": [(pisa_timing_cohorts, ["STD-MIRT", "LLR-MIRT", "C-MIRT"])],
         "pisa_qqq": [(qqq_cohorts, ["STD-MIRT", "PCA-LR", "LLR-MIRT", "C-MIRT-PriorOnly", "C-MIRT"])],
     }

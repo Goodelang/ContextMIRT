@@ -164,8 +164,10 @@ def plot_convergence_curves(sim_hist, emp_hist, out_fig_path):
     plt.tight_layout()
     os.makedirs(os.path.dirname(out_fig_path), exist_ok=True)
     plt.savefig(out_fig_path, dpi=300, bbox_inches='tight')
+    pdf_path = os.path.splitext(out_fig_path)[0] + '.pdf'
+    plt.savefig(pdf_path, bbox_inches='tight')
     plt.close()
-    print(f"Convergence plot saved to: {out_fig_path}")
+    print(f"Convergence plot saved to: {out_fig_path} and {pdf_path}")
 
 def main():
     print("Running ELBO Convergence Analysis...")

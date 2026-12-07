@@ -95,21 +95,50 @@ def preprocess_timss_country(code="sgp"):
                     Y[i, j] = is_correct
                     Mask[i, j] = 1.0
 
-    # Preserve NaNs here; training-fold median imputation and Z-scoring occur in experiment scripts
+    # Properly score co-administered science items (0/1 correctness) and clean demographic missing codes.
+    # Unadministered, not-reached, omitted, and invalid responses remain NaN for fold-safe imputation.
     X_cols = []
+    bg_labels = []
     for c in TIMSS_BG_COLS:
-        if c in df_filtered.columns:
-            series = df_filtered[c]
-        else:
-            series = pd.Series(np.zeros(n_students))
+        bg_labels.append(str(meta.column_names_to_labels.get(c, c)))
+        if c not in df_filtered.columns:
+            X_cols.append(np.full(n_students, np.nan, dtype=np.float32))
+            continue
 
-        if not pd.api.types.is_numeric_dtype(series):
-            series = pd.Series(pd.factorize(series)[0], dtype=np.float32)
-            series[series == -1] = np.nan
-        else:
-            series = series.astype(np.float32)
+        raw_vals = df_filtered[c].values
+        val_labels = meta.variable_value_labels.get(c, {})
 
-        X_cols.append(series.values)
+        if c.startswith('SE'):
+            # Dichotomize science items consistently with IEA scoring keys (any credit = 1, incorrect = 0)
+            correct_codes = set()
+            missing_codes = set()
+            for v_code, v_lab in val_labels.items():
+                lab_l = str(v_lab).lower()
+                if any(tok in lab_l for tok in ('not reached', 'not administered', 'omitted', 'invalid', 'not applicable', 'sysmis')):
+                    missing_codes.add(v_code)
+                elif '*' in lab_l or ('correct' in lab_l and 'incorrect' not in lab_l) or 'partial' in lab_l:
+                    correct_codes.add(v_code)
+
+            scored = np.full(n_students, np.nan, dtype=np.float32)
+            for idx_r, v in enumerate(raw_vals):
+                if pd.isna(v) or v in missing_codes:
+                    continue
+                scored[idx_r] = 1.0 if v in correct_codes else 0.0
+            X_cols.append(scored)
+        else:
+            # Demographic variables (ITSEX, BSDAGE): mask SPSS missing codes (e.g., 9/99) as NaN
+            missing_codes = {
+                v_code for v_code, v_lab in val_labels.items()
+                if any(tok in str(v_lab).lower() for tok in ('omitted', 'invalid', 'not applicable', 'not administered'))
+            }
+            if not pd.api.types.is_numeric_dtype(df_filtered[c]):
+                arr = pd.Series(pd.factorize(df_filtered[c])[0], dtype=np.float32).values
+                arr[arr == -1] = np.nan
+            else:
+                arr = df_filtered[c].astype(np.float32).values.copy()
+                for mc in missing_codes:
+                    arr[arr == float(mc)] = np.nan
+            X_cols.append(arr)
 
     X = np.stack(X_cols, axis=1).astype(np.float32)
     bsmmat = (
@@ -120,7 +149,16 @@ def preprocess_timss_country(code="sgp"):
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
     out_path = os.path.join(OUTPUT_DIR, f"timss_{code.lower()}_context.npz")
-    np.savez(out_path, Y=Y, Mask=Mask, X=X, bsmmat=bsmmat, n_items=n_items)
+    np.savez(
+        out_path,
+        Y=Y,
+        Mask=Mask,
+        X=X,
+        bsmmat=bsmmat,
+        n_items=n_items,
+        bg_cols=np.array(TIMSS_BG_COLS),
+        bg_labels=np.array(bg_labels),
+    )
     print(f"Saved TIMSS {code.upper()}: {out_path} (n={n_students}, items={n_items}, d_bg={X.shape[1]})")
 
 

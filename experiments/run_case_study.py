@@ -181,7 +181,12 @@ def run_case_study():
     questionnaire_insights = []
     for rank, f_idx in enumerate(top_attr_indices):
         f_name = TIMSS_BG_COLS[f_idx] if f_idx < len(TIMSS_BG_COLS) else f"X_{f_idx}"
-        corr_with_pv, _ = pearsonr(X[:, f_idx], bsmmat) if not np.isnan(bsmmat).all() else (0.0, 0.0)
+        valid_mask = np.isfinite(X[:, f_idx]) & np.isfinite(bsmmat)
+        corr_with_pv, _ = (
+            pearsonr(X[valid_mask, f_idx], bsmmat[valid_mask])
+            if valid_mask.sum() > 2 and np.std(X[valid_mask, f_idx]) > 1e-8
+            else (0.0, 1.0)
+        )
         questionnaire_insights.append({
             "rank": rank + 1,
             "feature_code": f_name,
