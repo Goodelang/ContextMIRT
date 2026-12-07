@@ -54,8 +54,12 @@ def multivariate_normal_kl(mu_q, L_q, mu_p, L_p):
 
 class ContextEncoder(nn.Module):
     """Maps background covariates X to conditional Gaussian prior parameters."""
-    def __init__(self, n_bg_features, n_dims, hidden_dim=64, n_hidden_layers=2):
+    def __init__(self, n_bg_features, n_dims, hidden_dim=64, n_hidden_layers=2, activation="tanh"):
         super(ContextEncoder, self).__init__()
+        act_map = {"tanh": nn.Tanh, "elu": nn.ELU, "gelu": nn.GELU}
+        if activation not in act_map:
+            raise ValueError(f"Unsupported prior activation '{activation}'. Expected one of {list(act_map)}.")
+        act_cls = act_map[activation]
         layers = []
         in_dim = n_bg_features
         if n_hidden_layers == 1:
@@ -66,7 +70,7 @@ class ContextEncoder(nn.Module):
             dims = [hidden_dim * 2, hidden_dim] + [max(16, hidden_dim // 2)] * (n_hidden_layers - 2)
         for d in dims:
             layers.append(nn.Linear(in_dim, d))
-            layers.append(nn.Tanh())
+            layers.append(act_cls())
             in_dim = d
         self.net = nn.Sequential(*layers)
         self.fc_mu = nn.Linear(in_dim, n_dims)
@@ -523,12 +527,26 @@ class LinearLR_SparseDIF(LinearLatentRegressionMIRT):
 
 class ContextMIRT_SparseDIF(_BaseVariationalMIRT):
     """ContextMIRT with examinee-specific neural conditional prior and L1-regularized DIF moderation."""
-    def __init__(self, n_items, n_dims, n_bg_features, hidden_dim=64, correlated=False, n_hidden_layers=2, q_mask=None):
+    def __init__(
+        self,
+        n_items,
+        n_dims,
+        n_bg_features,
+        hidden_dim=64,
+        correlated=False,
+        n_hidden_layers=2,
+        q_mask=None,
+        prior_activation="tanh",
+    ):
         super().__init__(n_items, n_dims, correlated=correlated, q_mask=q_mask)
         self.n_bg_features = n_bg_features
         self.gamma = nn.Parameter(torch.zeros(n_items, n_bg_features))
         self.context_encoder = ContextEncoder(
-            n_bg_features, n_dims, hidden_dim=hidden_dim, n_hidden_layers=n_hidden_layers
+            n_bg_features,
+            n_dims,
+            hidden_dim=hidden_dim,
+            n_hidden_layers=n_hidden_layers,
+            activation=prior_activation,
         )
         self.theta_encoder = VariationalThetaEncoder(
             n_items, n_dims, hidden_dim=hidden_dim * 2, correlated=correlated

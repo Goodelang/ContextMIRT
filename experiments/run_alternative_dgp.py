@@ -76,10 +76,12 @@ def generate_custom_dgp_data(n_users=2500, n_items=60, n_dims=3, n_bg_features=6
 
 def run_dgp_benchmark(nonlinearities=["tanh", "relu", "sigmoid", "step"], seeds=[42, 100, 200, 300, 400], epochs=60):
     all_dgp_results = {}
-    models = ["STD-MIRT", "LLR-MIRT", "C-MIRT"]
     
     for dgp_type in nonlinearities:
         print(f"Evaluating DGP Non-Linearity: {dgp_type.upper()}")
+        models = ["STD-MIRT", "LLR-MIRT", "C-MIRT"]
+        if dgp_type == "relu":
+            models = models + ["C-MIRT (ELU)", "C-MIRT (GELU)"]
         dgp_res = {m: [] for m in models}
         
         for s in seeds:
@@ -111,8 +113,12 @@ def run_dgp_benchmark(nonlinearities=["tanh", "relu", "sigmoid", "step"], seeds=
                     model = StandardMIRT(60, 3, correlated=True)
                 elif m_name == "LLR-MIRT":
                     model = LinearLatentRegressionMIRT(60, 3, 6, correlated=True)
+                elif m_name == "C-MIRT (ELU)":
+                    model = ContextMIRT_SparseDIF(60, 3, 6, correlated=True, prior_activation="elu")
+                elif m_name == "C-MIRT (GELU)":
+                    model = ContextMIRT_SparseDIF(60, 3, 6, correlated=True, prior_activation="gelu")
                 else:
-                    model = ContextMIRT_SparseDIF(60, 3, 6, correlated=True)
+                    model = ContextMIRT_SparseDIF(60, 3, 6, correlated=True, prior_activation="tanh")
                     
                 opt = torch.optim.AdamW(model.parameters(), lr=0.005, weight_decay=1e-4)
                 model.train()
